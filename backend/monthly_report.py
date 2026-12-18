@@ -678,7 +678,7 @@ def build_report_stats(
         "note": "Trailing averages use monthly cashflow; lifestyle approximated when category history is thin",
     }
 
-    planned = planned_spend_keys(learned_facts) if learned_facts is not None else set()
+    planned = planned_spend_keys(learned_facts, user_id=user_id) if learned_facts is not None else set()
     deltas = _category_deltas(
         current.get("categories") or [],
         previous.get("categories") or [],
@@ -702,7 +702,7 @@ def build_report_stats(
     goal_docs: list[dict[str, Any]] = []
     if goals_col is not None:
         try:
-            goal_docs = list(goals_col.find({"status": "active"}).limit(20))
+            goal_docs = list(goals_col.find({"user_id": user_id, "status": "active"}).limit(20))
         except Exception as exc:  # noqa: BLE001
             print(f"Warning: goals for month-end review skipped: {exc}")
 
@@ -911,6 +911,7 @@ def _narrate_report(
     settings: Collection | None = None,
     learned_facts: Collection | None = None,
     goals_col: Collection | None = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
     provider = get_provider(provider_name)
     # Slim payload for the model
@@ -955,6 +956,7 @@ def _narrate_report(
             settings=settings,
             learned_facts=learned_facts,
             goals_col=goals_col,
+            user_id=user_id,
         )
         system = build_persona_system_prompt(
             REPORT_SYSTEM,
@@ -962,6 +964,7 @@ def _narrate_report(
             learned_facts=learned_facts,
             severity=severity,
             extra_grounding=None,
+            user_id=user_id,
         )
         try:
             from advisor_memory import memories_for_prompt
@@ -976,6 +979,7 @@ def _narrate_report(
                     learned_facts=learned_facts,
                     severity=severity,
                     extra_grounding="Advisor memory:\n" + "\n".join(mem_lines),
+                    user_id=user_id,
                 )
         except Exception:
             pass
@@ -1106,6 +1110,7 @@ def generate_monthly_report(
         settings=settings,
         learned_facts=learned_facts,
         goals_col=goals_col,
+        user_id=user_id,
     )
     stats.pop("_memories_col", None)
 

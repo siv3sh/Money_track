@@ -2,14 +2,59 @@
 
 from __future__ import annotations
 
+import base64
+import hashlib
+import hmac
 import os
 import re
+import time
 from typing import Any
 
 import httpx
 
 RESEND_API_KEY = os.getenv("RESEND_API_KEY", "").strip()
 RESEND_INBOUND_DOMAIN = (os.getenv("RESEND_INBOUND_DOMAIN") or "").strip().lower().lstrip("@")
+# Signing secret from the Resend webhook page (starts with "whsec_").
+RESEND_WEBHOOK_SECRET = (os.getenv("RESEND_WEBHOOK_SECRET") or "").strip()
+
+_EMAIL_ID_RE = re.compile(r"[0-9a-fA-F-]{8,64}")
+_SIGNATURE_TOLERANCE_SEC = 5 * 60
+
+
+def verify_webhook_signature(
+    body: bytes,
+    headers: Any,
+    *,
+    secret: str | None = None,
+    now: float | None = None,
+) -> bool:
+    """Verify a Resend (Svix) webhook signature: HMAC-SHA256 of "id.timestamp.body"."""
+    secret = RESEND_WEBHOOK_SECRET if secret is None else secret
+    if not secret:
+        return False
+    msg_id = headers.get("svix-id") or ""
+    ts = headers.get("svix-timestamp") or ""
+    sig_header = headers.get("svix-signature") or ""
+    if not (msg_id and ts and sig_header):
+        return False
+    try:
+        ts_int = int(ts)
+    except ValueError:
+        return False
+    if abs((now if now is not None else time.time()) - ts_int) > _SIGNATURE_TOLERANCE_SEC:
+        return False
+    key_b64 = secret[len("whsec_"):] if secret.startswith("whsec_") else secret
+    try:
+        key = base64.b64decode(key_b64)
+    except Exception:  # noqa: BLE001
+        return False
+    signed = f"{msg_id}.{ts}.".encode() + body
+    expected = base64.b64encode(hmac.new(key, signed, hashlib.sha256).digest()).decode()
+    for part in sig_header.split():
+        version, _, sig = part.partition(",")
+        if version == "v1" and hmac.compare_digest(sig, expected):
+            return True
+    return False
 
 
 def inbound_configured() -> bool:
@@ -57,6 +102,9 @@ def fetch_received_email(email_id: str) -> dict[str, Any]:
     eid = (email_id or "").strip()
     if not eid:
         raise RuntimeError("missing email_id")
+    # Goes into the URL path with our API key attached, so allow ids only.
+    if not _EMAIL_ID_RE.fullmatch(eid):
+        raise RuntimeError("invalid email_id")
     with httpx.Client(timeout=30.0) as client:
         resp = client.get(
             f"https://api.resend.com/emails/receiving/{eid}",

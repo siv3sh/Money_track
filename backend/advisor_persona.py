@@ -55,9 +55,8 @@ def get_advisor_persona_settings(
 ) -> dict[str, Any]:
     doc: dict[str, Any] = {}
     if settings is not None:
+        # Per-user doc only; the legacy global doc is copied to the owner at startup.
         doc = settings.find_one({"_id": _persona_settings_id(user_id)}) or {}
-        if not doc and user_id is not None:
-            doc = settings.find_one({"_id": SETTINGS_ID}) or {}
     persona = (doc.get("persona_text") or "").strip() or default_persona_text()
     sensitivity = doc.get("strictness_sensitivity")
     try:
@@ -379,9 +378,10 @@ def build_chat_system_prompt(
     *,
     learned_facts: Collection | None = None,
     severity: dict[str, Any] | None = None,
+    user_id: Any = None,
 ) -> str:
     """Slim system prompt for floating advisor chat — avoids full persona file + fact dump."""
-    profile = advisor_profile_from_facts(learned_facts)
+    profile = advisor_profile_from_facts(learned_facts, user_id=user_id)
     sev = severity or {
         "level": "informational",
         "context_line": "tone: informational",
@@ -421,10 +421,11 @@ def build_persona_system_prompt(
     learned_facts: Collection | None = None,
     severity: dict[str, Any] | None = None,
     extra_grounding: str | None = None,
+    user_id: Any = None,
 ) -> str:
     """Compose system prompt: persona + trained profile + severity + learned facts + task."""
-    cfg = get_advisor_persona_settings(settings)
-    profile = advisor_profile_from_facts(learned_facts)
+    cfg = get_advisor_persona_settings(settings, user_id=user_id)
+    profile = advisor_profile_from_facts(learned_facts, user_id=user_id)
     sev = severity or {
         "level": "informational",
         "context_line": "tone: informational",
@@ -434,7 +435,7 @@ def build_persona_system_prompt(
 
     facts_lines = []
     if learned_facts is not None:
-        for row in facts_for_ai_context(learned_facts)[:25]:
+        for row in facts_for_ai_context(learned_facts, user_id=user_id)[:25]:
             # Skip raw advisor_profile rows — already in TRAINED PROFILE block
             if row.get("type") == "advisor_profile":
                 continue
@@ -505,9 +506,10 @@ def system_briefing(
     learned_facts: Collection | None = None,
     severity: dict[str, Any] | None = None,
     analytics: dict[str, Any] | None = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
     """Short deterministic advisor strip for every page (same trained model as Planning)."""
-    profile = advisor_profile_from_facts(learned_facts)
+    profile = advisor_profile_from_facts(learned_facts, user_id=user_id)
     name = profile.get("preferred_name") or "you"
     level: Severity = (severity or {}).get("level") or "informational"  # type: ignore[assignment]
     reasons = list((severity or {}).get("reasons") or [])
@@ -715,6 +717,7 @@ def enrich_alerts_with_persona(
     settings: Collection | None = None,
     learned_facts: Collection | None = None,
     goals_col: Collection | None = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
     """Attach advisor_severity + advisor_message + system-wide advisor briefing."""
     sev = severity_from_analytics_bundle(
@@ -722,8 +725,9 @@ def enrich_alerts_with_persona(
         settings=settings,
         learned_facts=learned_facts,
         goals_col=goals_col,
+        user_id=user_id,
     )
-    profile = advisor_profile_from_facts(learned_facts)
+    profile = advisor_profile_from_facts(learned_facts, user_id=user_id)
     global_level: Severity = sev.get("level") or "informational"  # type: ignore[assignment]
     alerts = list(analytics.get("alerts") or [])
     out = []
@@ -741,6 +745,7 @@ def enrich_alerts_with_persona(
         learned_facts=learned_facts,
         severity=sev,
         analytics=analytics,
+        user_id=user_id,
     )
     return analytics
 
@@ -752,11 +757,12 @@ def severity_from_analytics_bundle(
     learned_facts: Collection | None = None,
     planning_advisor: dict[str, Any] | None = None,
     goals_col: Collection | None = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
-    cfg = get_advisor_persona_settings(settings)
+    cfg = get_advisor_persona_settings(settings, user_id=user_id)
     goal_docs = []
-    if goals_col is not None:
-        goal_docs = list(goals_col.find({"status": "active"}).limit(20))
+    if goals_col is not None and user_id is not None:
+        goal_docs = list(goals_col.find({"user_id": user_id, "status": "active"}).limit(20))
 
     # Approximate liability pressure from discretionary share of income
     history: list[float] = []

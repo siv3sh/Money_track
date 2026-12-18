@@ -20,26 +20,24 @@ ph = PasswordHasher(time_cost=3, memory_cost=65536, parallelism=4, hash_len=32, 
 _bearer = HTTPBearer(auto_error=False)
 
 _raw_jwt = os.getenv("JWT_SECRET", "").strip()
-_api_key = os.getenv("API_KEY", "").strip()
 _env_name = (os.getenv("ENV") or os.getenv("APP_ENV") or "production").strip().lower()
 _INSECURE = "dev-insecure-change-me"
 
+_DEV_ENVS = {"development", "dev", "local", "test"}
+
 if _raw_jwt and _raw_jwt not in {_INSECURE, "change-me-to-a-long-random-string"}:
+    if len(_raw_jwt) < 32 and _env_name not in _DEV_ENVS:
+        raise RuntimeError("JWT_SECRET must be at least 32 characters in production.")
     JWT_SECRET = _raw_jwt
-elif _api_key:
-    # Temporary fallback so deploys that only set API_KEY still boot.
-    # Prefer a dedicated JWT_SECRET in Render (do not share webhook/cron secrets long-term).
-    print(
-        "WARNING: JWT_SECRET unset — falling back to API_KEY for token signing. "
-        "Set JWT_SECRET to a long random value in Render env."
-    )
-    JWT_SECRET = _api_key
-elif _env_name in {"development", "dev", "local", "test"}:
+elif _env_name in _DEV_ENVS:
     JWT_SECRET = _INSECURE
     print("WARNING: using insecure JWT_SECRET for local development only.")
 else:
+    # No fallback to API_KEY: that key is shared with phones and the cron job,
+    # and anyone holding it could mint a login token for any account.
     raise RuntimeError(
-        "JWT_SECRET (or API_KEY fallback) must be set to a long random value in production."
+        "JWT_SECRET must be set to a long random value in production "
+        '(python -c "import secrets; print(secrets.token_urlsafe(48))").'
     )
 JWT_ALG = "HS256"
 JWT_DAYS = int(os.getenv("JWT_EXPIRE_DAYS", "14"))
@@ -114,6 +112,20 @@ def decode_token(token: str) -> dict[str, Any]:
         raise HTTPException(status_code=401, detail="Session expired — please log in again") from exc
     except jwt.InvalidTokenError as exc:
         raise HTTPException(status_code=401, detail="Invalid session — please log in again") from exc
+
+
+def token_is_revoked(payload: dict[str, Any], user: dict[str, Any]) -> bool:
+    """True when the token was issued before the user's last password change/reset."""
+    changed = user.get("password_changed_at")
+    if not isinstance(changed, datetime):
+        return False
+    if changed.tzinfo is None:
+        changed = changed.replace(tzinfo=timezone.utc)
+    try:
+        iat = int(payload.get("iat"))
+    except (TypeError, ValueError):
+        return True
+    return iat < int(changed.timestamp())
 
 
 def serialize_user(doc: dict[str, Any]) -> dict[str, Any]:
@@ -358,6 +370,8 @@ async def get_current_user(
     doc = users.find_one({"_id": uid})
     if not doc:
         raise HTTPException(status_code=401, detail="Account not found — please log in again")
+    if token_is_revoked(payload, doc):
+        raise HTTPException(status_code=401, detail="Your password changed — please log in again")
     if doc.get("disabled"):
         raise HTTPException(status_code=403, detail="This account has been disabled")
     request.state.user = doc
@@ -426,6 +440,8 @@ def reset_password_with_token(users: Collection, token: str, new_password: str) 
             "$set": {
                 "password_hash": hash_password(new_password),
                 "updated_at": _now(),
+                # Sessions issued before this second stop working (see token_is_revoked).
+                "password_changed_at": _now().replace(microsecond=0),
             },
             "$unset": {
                 "password_reset_token_hash": "",
@@ -457,6 +473,8 @@ def change_password(
             "$set": {
                 "password_hash": hash_password(new_password),
                 "updated_at": _now(),
+                # Sessions issued before this second stop working (see token_is_revoked).
+                "password_changed_at": _now().replace(microsecond=0),
             },
             "$unset": {
                 "password_reset_token_hash": "",

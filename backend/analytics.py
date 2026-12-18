@@ -929,16 +929,10 @@ def build_analytics(
             )
 
             # Learned budget targets fill gaps; explicit budgets_col wins on conflict
-            try:
-                learned_budgets = budget_targets_from_facts(learned_facts, user_id=user_id)
-            except TypeError:
-                learned_budgets = budget_targets_from_facts(learned_facts)
+            learned_budgets = budget_targets_from_facts(learned_facts, user_id=user_id)
             for cat, amt in learned_budgets.items():
                 budget_map.setdefault(cat, amt)
-            try:
-                one_off_fps = one_off_fingerprints(learned_facts, user_id=user_id)
-            except TypeError:
-                one_off_fps = one_off_fingerprints(learned_facts)
+            one_off_fps = one_off_fingerprints(learned_facts, user_id=user_id)
             income_profile = income_profile_from_facts(learned_facts, user_id=user_id)
         except Exception as exc:  # noqa: BLE001
             print(f"Warning: could not load learned facts for analytics: {exc}")
@@ -953,12 +947,12 @@ def build_analytics(
     if not lite:
         try:
             sms_doc = transactions.find_one(
-                {"source": "sms"}, sort=[("received_at", -1)], projection={"received_at": 1}
+                {"user_id": user_id, "source": "sms"}, sort=[("received_at", -1)], projection={"received_at": 1}
             )
             if sms_doc and isinstance(sms_doc.get("received_at"), datetime):
                 freshness["last_sms_at"] = sms_doc["received_at"].isoformat()
             stmt_doc = transactions.find_one(
-                {"source": "statement"},
+                {"user_id": user_id, "source": "statement"},
                 sort=[("received_at", -1)],
                 projection={"received_at": 1},
             )

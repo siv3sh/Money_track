@@ -663,6 +663,7 @@ def attach_smart_insights(
             settings=settings,
             learned_facts=learned_facts,
             goals_col=goals_col,
+            user_id=user_id,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: advisor alert enrich skipped: {exc}")

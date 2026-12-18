@@ -68,6 +68,7 @@ def build_compact_chat_user_state(
     memory_lines: list[str],
     learned_facts: Collection | None,
     just_remembered: str | None = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
     """Compact UserState for advisor chat — aggregates only, capped lists."""
     o = analytics.get("overview") or {}
@@ -78,7 +79,7 @@ def build_compact_chat_user_state(
 
     facts: list[dict[str, str]] = []
     if learned_facts is not None:
-        for row in facts_for_ai_context(learned_facts)[:8]:
+        for row in facts_for_ai_context(learned_facts, user_id=user_id)[:8]:
             if row.get("type") == "advisor_profile":
                 continue
             facts.append(
@@ -222,7 +223,7 @@ def answer_lifecycle_nudge(
     """Persist a credit/spend explanation so future chats remember it like a human would."""
     if user_id is None:
         raise ValueError("user_id is required for nudge answers")
-    profile = advisor_profile_from_facts(learned_facts)
+    profile = advisor_profile_from_facts(learned_facts, user_id=user_id)
     name = profile.get("preferred_name") or "you"
     kind_n = (kind or "").strip().lower()
     text = (free_text or answer or "").strip()
@@ -261,6 +262,7 @@ def answer_lifecycle_nudge(
                     "merchant": merchant,
                     "answer_raw": text[:200],
                 },
+                user_id=user_id,
             )
             upsert_fact(
                 learned_facts,
@@ -274,6 +276,7 @@ def answer_lifecycle_nudge(
                     else f"Credit from {merchant} was {label}"
                 ),
                 meta={"nudge_id": nudge_id, "merchant": merchant, "amount": amount},
+                user_id=user_id,
             )
         mark_nudge_answered(
             memories,
@@ -281,6 +284,7 @@ def answer_lifecycle_nudge(
             answer=label,
             summary=remembered,
             meta={"kind": "credit_source", "merchant": merchant, "amount": amount},
+            user_id=user_id,
         )
     elif kind_n == "spend_probe":
         label = _normalize_spend_answer(text)
@@ -307,6 +311,7 @@ def answer_lifecycle_nudge(
                     "category": category,
                     "answer_raw": text[:200],
                 },
+                user_id=user_id,
             )
         mark_nudge_answered(
             memories,
@@ -319,6 +324,7 @@ def answer_lifecycle_nudge(
                 "amount": amount,
                 "category": category,
             },
+            user_id=user_id,
         )
     else:
         label = text[:120]
@@ -329,6 +335,7 @@ def answer_lifecycle_nudge(
             answer=label,
             summary=remembered,
             meta={"kind": kind_n},
+            user_id=user_id,
         )
 
     ack = (
@@ -374,12 +381,13 @@ def capture_open_nudge_from_chat(
     message: str,
     memories: Collection,
     learned_facts: Collection | None,
+    user_id: Any = None,
 ) -> dict[str, Any] | None:
     """If the user is clearly answering an open credit/spend ask in free chat, persist it."""
     text = (message or "").strip()
     if len(text) < 2:
         return None
-    asks = open_asks(memories, limit=6)
+    asks = open_asks(memories, limit=6, user_id=user_id)
     if not asks:
         return None
 
@@ -413,6 +421,7 @@ def capture_open_nudge_from_chat(
             answer=text,
             free_text=text,
             sessions=None,
+            user_id=user_id,
         )
     except ValueError:
         return None
@@ -585,9 +594,9 @@ def chat(
         user_id=user_id,
     )
     severity = analytics.get("advisor_severity") or severity_from_analytics_bundle(
-        analytics, settings=settings, learned_facts=learned_facts, goals_col=goals_col
+        analytics, settings=settings, learned_facts=learned_facts, goals_col=goals_col, user_id=user_id
     )
-    profile = advisor_profile_from_facts(learned_facts)
+    profile = advisor_profile_from_facts(learned_facts, user_id=user_id)
     maybe_append_from_severity(memories, severity=severity, profile=profile, user_id=user_id)
 
     # If they're answering an open "where from?" / "why spend?" in free text — remember it
@@ -595,6 +604,7 @@ def chat(
         message=question,
         memories=memories,
         learned_facts=learned_facts,
+        user_id=user_id,
     )
 
     # Goal milestones → memory
@@ -618,6 +628,7 @@ def chat(
     system = build_chat_system_prompt(
         learned_facts=learned_facts,
         severity=severity,
+        user_id=user_id,
     )
 
     history = session.get("messages") or []
@@ -644,6 +655,7 @@ def chat(
         memory_lines=mem_lines,
         learned_facts=learned_facts,
         just_remembered=(captured or {}).get("remembered"),
+        user_id=user_id,
     )
     remember_bit = ""
     if captured:
@@ -696,7 +708,7 @@ def decision_comment(
     user_id: Any = None,
 ) -> dict[str, Any]:
     """One-line advisor interjection for a user action — deterministic, grounded."""
-    profile = advisor_profile_from_facts(learned_facts)
+    profile = advisor_profile_from_facts(learned_facts, user_id=user_id)
     name = profile.get("preferred_name") or "you"
     motivation = profile.get("motivation") or "your goal"
     soft = profile.get("soft_spot")
@@ -705,6 +717,7 @@ def decision_comment(
         settings=settings,
         learned_facts=learned_facts,
         goals_col=goals_col,
+        user_id=user_id,
     )
     level = severity.get("level") or "informational"
 
@@ -824,7 +837,7 @@ def goal_impact_for_spend(
     user_id: Any = None,
 ) -> dict[str, Any]:
     """Recompute rough time-to-goal if this discretionary spend instead went to the goal."""
-    profile = advisor_profile_from_facts(learned_facts)
+    profile = advisor_profile_from_facts(learned_facts, user_id=user_id)
     name = profile.get("preferred_name") or "you"
     if goals_col is None or amount <= 0:
         return {"comment": None, "impact": None}
@@ -904,9 +917,10 @@ def detect_money_mood(
     transactions: Collection | None = None,
     learned_facts: Collection | None = None,
     goals_col: Collection | None = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
     """Deterministic mood layer: month_start / salary_happy / spend_curious / credit_curious."""
-    profile = advisor_profile_from_facts(learned_facts)
+    profile = advisor_profile_from_facts(learned_facts, user_id=user_id)
     name = profile.get("preferred_name") or "you"
     motivation = profile.get("motivation") or "your goal"
     soft = profile.get("soft_spot")
@@ -938,7 +952,7 @@ def detect_money_mood(
 
     # 2) Salary landed this month — be happy
     recent_salary = None
-    salary_needles = salary_needles_from_facts(learned_facts)
+    salary_needles = salary_needles_from_facts(learned_facts, user_id=user_id)
     if transactions is not None:
         since = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
         for doc in transactions.find(
@@ -967,6 +981,7 @@ def detect_money_mood(
             profile=profile,
             analytics=analytics,
             transactions=transactions,
+            user_id=user_id,
         )
         headline = (
             f"{name}!!! Salary's in"
@@ -996,20 +1011,23 @@ def build_lifecycle_nudges(
     transactions: Collection | None = None,
     learned_facts: Collection | None = None,
     goals_col: Collection | None = None,
+    user_id: Any = None,
 ) -> list[dict[str, Any]]:
     """Month-start excitement, salary cheer, spend 'why?', credit 'where from?'."""
-    profile = advisor_profile_from_facts(learned_facts)
+    profile = advisor_profile_from_facts(learned_facts, user_id=user_id)
     name = profile.get("preferred_name") or "you"
     soft = profile.get("soft_spot") or temptation_label(
         profile=profile,
         analytics=analytics,
         transactions=transactions,
+        user_id=user_id,
     )
     mood = detect_money_mood(
         analytics=analytics,
         transactions=transactions,
         learned_facts=learned_facts,
         goals_col=goals_col,
+        user_id=user_id,
     )
     ym = mood["month"]
     nudges: list[dict[str, Any]] = []
@@ -1083,7 +1101,7 @@ def build_lifecycle_nudges(
             merchant = str(doc.get("merchant") or doc.get("category") or "that spend")
             day = (_as_utc(doc.get("received_at")) or _now()).strftime("%Y-%m-%d")
             key = f"spend_probe:{ym}:{merchant.lower()[:40]}:{int(amt)}"
-            if is_nudge_answered(memories, key):
+            if is_nudge_answered(memories, key, user_id=user_id):
                 continue
             mem = append_memory(
                 memories,
@@ -1128,7 +1146,7 @@ def build_lifecycle_nudges(
                 doc.get("merchant"),
                 doc.get("raw_text"),
                 doc.get("category"),
-                extra_needles=salary_needles_from_facts(learned_facts),
+                extra_needles=salary_needles_from_facts(learned_facts, user_id=user_id),
             ):
                 continue
             cat = str(doc.get("category") or "")
@@ -1136,13 +1154,14 @@ def build_lifecycle_nudges(
                 continue
             merchant = str(doc.get("merchant") or "unknown source")
             key = f"credit_ask:{ym}:{merchant.lower()[:40]}:{int(amt)}"
-            if is_nudge_answered(memories, key):
+            if is_nudge_answered(memories, key, user_id=user_id):
                 continue
             # If we already know this merchant's usual source, mention it — don't re-grill
             known = None
             if learned_facts is not None:
                 known = learned_facts.find_one(
                     {
+                        "user_id": user_id,
                         "fact_type": "income_profile",
                         "key_norm": f"credit_from:{merchant.lower()[:60]}",
                     }
@@ -1212,12 +1231,14 @@ def on_new_transaction(
     learned_facts: Collection | None = None,
     goals_col: Collection | None = None,
     transactions: Collection | None = None,
+    user_id: Any = None,
 ) -> dict[str, Any] | None:
     """Realtime advisor reaction when an SMS/txn is stored."""
-    user_id = txn.get("user_id")
+    if user_id is None:
+        user_id = txn.get("user_id")
     if user_id is None:
         return None
-    profile = advisor_profile_from_facts(learned_facts)
+    profile = advisor_profile_from_facts(learned_facts, user_id=user_id)
     name = profile.get("preferred_name") or "you"
     motivation = profile.get("motivation") or "your goal"
     if goals_col is not None:
@@ -1237,10 +1258,10 @@ def on_new_transaction(
         txn.get("merchant"),
         txn.get("raw_text"),
         cat,
-        extra_needles=salary_needles_from_facts(learned_facts),
+        extra_needles=salary_needles_from_facts(learned_facts, user_id=user_id),
     ):
         kind = "salary_day"
-        drag = temptation_label(profile=profile, transactions=transactions)
+        drag = temptation_label(profile=profile, transactions=transactions, user_id=user_id)
         message = (
             f"{name}!!! Salary hit — ₹{amt:,.0f}. I'm genuinely happy for you. "
             f"Do the split now: Invest → Buffer → {motivation} → then play. "
@@ -1256,12 +1277,13 @@ def on_new_transaction(
     elif typ == "credit" and amt >= CREDIT_ASK_INR and cat not in {"Transfers", "Investments"}:
         kind = "credit_source"
         key = f"credit_ask:{ym}:{merchant.lower()[:40]}:{int(amt)}"
-        if is_nudge_answered(memories, key):
+        if is_nudge_answered(memories, key, user_id=user_id):
             return None
         known = None
         if learned_facts is not None:
             known = learned_facts.find_one(
                 {
+                    "user_id": user_id,
                     "fact_type": "income_profile",
                     "key_norm": f"credit_from:{merchant.lower()[:60]}",
                 }
@@ -1293,7 +1315,7 @@ def on_new_transaction(
     } and amt >= SPEND_PROBE_INR:
         kind = "spend_probe"
         key = f"spend_probe:{ym}:{merchant.lower()[:40]}:{int(amt)}"
-        if is_nudge_answered(memories, key):
+        if is_nudge_answered(memories, key, user_id=user_id):
             return None
         message = (
             f"{name}, ₹{amt:,.0f} at {merchant} ({cat}). "
@@ -1358,7 +1380,7 @@ def collect_nudges(
     learn_questions: list[dict[str, Any]] | None = None,
 ) -> list[dict[str, Any]]:
     """Event-style nudges for the chat widget inbox."""
-    profile = advisor_profile_from_facts(learned_facts)
+    profile = advisor_profile_from_facts(learned_facts, user_id=user_id)
     name = profile.get("preferred_name") or "you"
     nudges: list[dict[str, Any]] = []
     analytics = analytics or {}
@@ -1374,6 +1396,7 @@ def collect_nudges(
             transactions=transactions,
             learned_facts=learned_facts,
             goals_col=goals_col,
+            user_id=user_id,
         )
     )
 
@@ -1500,11 +1523,13 @@ def presence_bootstrap(
         transactions=transactions,
         learned_facts=learned_facts,
         goals_col=goals_col,
+        user_id=user_id,
     )
     briefing = analytics.get("advisor") or system_briefing(
         learned_facts=learned_facts,
         severity=severity,
         analytics=analytics,
+        user_id=user_id,
     )
     # Prefer salary / month-start energy on the banner when present
     if mood.get("headline") and mood.get("mood") in {"salary_happy", "month_start"}:
@@ -1538,5 +1563,5 @@ def presence_bootstrap(
             "motivation": profile.get("motivation"),
             "soft_spot": profile.get("soft_spot"),
         },
-        "settings": get_advisor_persona_settings(settings),
+        "settings": get_advisor_persona_settings(settings, user_id=user_id),
     }

@@ -448,6 +448,7 @@ def run_ai_tally(
     settings: Any = None,
     learned_facts: Any = None,
     goals_col: Any = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
     """Ask the LLM: does this money story make sense?"""
     provider = get_provider(provider_name)
@@ -491,12 +492,14 @@ def run_ai_tally(
             settings=settings,
             learned_facts=learned_facts,
             goals_col=goals_col,
+            user_id=user_id,
         )
         system = build_persona_system_prompt(
             TALLY_SYSTEM + " Respond with JSON only.",
             settings=settings,
             learned_facts=learned_facts,
             severity=severity,
+            user_id=user_id,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: tally persona fallback: {exc}")

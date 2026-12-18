@@ -70,6 +70,8 @@ from resend_inbound import (
     inbound_configured,
     resend_inbound_webhook_url,
     token_from_recipients,
+    RESEND_WEBHOOK_SECRET,
+    verify_webhook_signature as verify_resend_signature,
 )
 from auth_users import (
     authenticate_user,
@@ -169,6 +171,9 @@ elif MONGO_URI:
     client = MongoClient(
         MONGO_URI,
         serverSelectionTimeoutMS=10000,
+        # Return aware UTC datetimes so comparisons with datetime.now(timezone.utc) work.
+        tz_aware=True,
+        tzinfo=timezone.utc,
         tlsCAFile=certifi.where(),
     )
 else:
@@ -249,6 +254,9 @@ def _serialize_linked(doc: dict[str, Any], *, include_token: bool = False) -> di
     )
 
 
+_ENV_NAME = (os.getenv("ENV") or os.getenv("APP_ENV") or "production").strip().lower()
+
+
 def _is_public_path(path: str) -> bool:
     """Explicit public allowlist — never expose /sms-webhook/debug or docs-by-prefix alone."""
     if path == "/health" or path == "/auth/login" or path == "/auth/register":
@@ -260,7 +268,8 @@ def _is_public_path(path: str) -> bool:
         "/billing/config",
     }:
         return True
-    if path.startswith("/jobs/"):
+    # Cron job checks X-API-Key itself. Exact path so new /jobs/* routes aren't public by default.
+    if path == "/jobs/monthly-report":
         return True
     if path == "/webhooks/resend-inbound" or path == "/webhooks/stripe":
         return True
@@ -310,13 +319,18 @@ async def require_login_middleware(request: Request, call_next):
         return JSONResponse({"detail": "Please log in"}, status_code=401)
     token = auth.split(" ", 1)[1].strip()
     try:
-        from auth_users import decode_token
+        from auth_users import decode_token, token_is_revoked
 
         payload = decode_token(token)
         uid = ObjectId(str(payload.get("sub")))
         user = users_col.find_one({"_id": uid})
         if not user:
             return JSONResponse({"detail": "Please log in"}, status_code=401)
+        if token_is_revoked(payload, user):
+            return JSONResponse(
+                {"detail": "Your password changed — please log in again"},
+                status_code=401,
+            )
         if user.get("disabled"):
             return JSONResponse(
                 {"detail": "This account has been disabled"},
@@ -338,6 +352,32 @@ async def require_login_middleware(request: Request, call_next):
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     except Exception:
         return JSONResponse({"detail": "Please log in"}, status_code=401)
+    return await call_next(request)
+
+
+# Body caps checked from Content-Length before anything reads the body.
+# Public webhooks carry one SMS/email; uploads allow the 8 MB PDF limit plus form overhead.
+_WEBHOOK_MAX_BODY = 256 * 1024
+_DEFAULT_MAX_BODY = 10 * 1024 * 1024
+
+
+@app.middleware("http")
+async def limit_body_size_middleware(request: Request, call_next):
+    raw_len = request.headers.get("content-length")
+    if raw_len:
+        try:
+            size = int(raw_len)
+        except ValueError:
+            return JSONResponse({"detail": "Invalid Content-Length"}, status_code=400)
+        path = request.url.path
+        is_webhook = (
+            path.startswith("/sms-webhook")
+            or path.startswith("/email-webhook")
+            or path.startswith("/webhooks/")
+        )
+        cap = _WEBHOOK_MAX_BODY if is_webhook else _DEFAULT_MAX_BODY
+        if size > cap:
+            return JSONResponse({"detail": "Request body too large"}, status_code=413)
     return await call_next(request)
 
 
@@ -410,6 +450,32 @@ try:
 except Exception as exc:  # noqa: BLE001 — allow import/boot without Mongo during local checks
     print(f"Warning: could not create Mongo indexes yet: {exc}")
 
+def _migrate_legacy_settings_to_owner(owner_id: ObjectId) -> None:
+    """Copy pre-multi-tenant global settings docs to the original owner, once.
+
+    Per-user readers no longer fall back to these global docs, so without this
+    the owner would silently lose their saved persona, plan and report settings.
+    """
+    for kind in ("monthly_report", "planning", "advisor_persona"):
+        try:
+            legacy = app_settings.find_one({"_id": kind})
+            if not legacy:
+                continue
+            target = f"{kind}:{owner_id}"  # same format as _settings_id()
+            if app_settings.find_one({"_id": target}):
+                continue
+            fields = {k: v for k, v in legacy.items() if k != "_id"}
+            fields["user_id"] = owner_id
+            app_settings.update_one(
+                {"_id": target},
+                {"$set": fields, "$setOnInsert": {"_id": target}},
+                upsert=True,
+            )
+            print(f"Copied legacy {kind} settings to owner {owner_id}")
+        except Exception as exc:  # noqa: BLE001
+            print(f"Warning: legacy {kind} settings copy skipped: {exc}")
+
+
 # Seed login user + one-shot legacy orphan backfill + default linked phone
 try:
     seeded = seed_user_from_env(users_col)
@@ -439,6 +505,12 @@ try:
                 upsert=True,
             )
             print(f"Legacy user_id migrate applied for {primary.get('email')}: {counts}")
+        # Idempotent: only copies when the owner has no per-user doc yet.
+        # The owner is whoever the one-shot legacy migrate assigned old data to.
+        legacy_owner = (
+            None if force else (migrated_flag or {}).get("primary_user_id")
+        ) or primary["_id"]
+        _migrate_legacy_settings_to_owner(legacy_owner)
 except Exception as exc:  # noqa: BLE001
     print(f"Warning: auth seed/migrate skipped: {exc}")
 
@@ -621,11 +693,6 @@ def _load_merchant_memory(*, user_id: ObjectId | None = None) -> dict[str, str]:
     try:
         # Learned merchant→category facts win over older memory on conflict
         memory.update(merchant_category_overrides(user_learned_facts, user_id=user_id))
-    except TypeError:
-        try:
-            memory.update(merchant_category_overrides(user_learned_facts))
-        except Exception as exc:  # noqa: BLE001
-            print(f"Warning: could not load learned merchant facts: {exc}")
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: could not load learned merchant facts: {exc}")
     return memory
@@ -635,10 +702,7 @@ def _load_salary_needles(*, user_id: ObjectId | None = None) -> list[str]:
     try:
         from learned_facts import salary_needles_from_facts
 
-        try:
-            return salary_needles_from_facts(user_learned_facts, user_id=user_id)
-        except TypeError:
-            return salary_needles_from_facts(user_learned_facts)
+        return salary_needles_from_facts(user_learned_facts, user_id=user_id)
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: could not load salary keywords: {exc}")
         return []
@@ -648,10 +712,7 @@ def _load_people_patterns(*, user_id: ObjectId | None = None) -> list[tuple[str,
     try:
         from learned_facts import people_patterns_from_facts
 
-        try:
-            return people_patterns_from_facts(user_learned_facts, user_id=user_id)
-        except TypeError:
-            return people_patterns_from_facts(user_learned_facts)
+        return people_patterns_from_facts(user_learned_facts, user_id=user_id)
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: could not load people patterns: {exc}")
         return []
@@ -906,7 +967,9 @@ def _import_statement_docs(
             print(f"Warning: could not index import RAG examples: {exc}")
 
     analysis = (
-        _analyze_import_batch(to_insert, inserted_oids=inserted_oids, run_ai=run_ai)
+        _analyze_import_batch(
+            to_insert, inserted_oids=inserted_oids, run_ai=run_ai, user_id=user_id
+        )
         if to_insert
         else None
     )
@@ -929,6 +992,7 @@ def _analyze_import_batch(
     *,
     inserted_oids: list[Any] | None = None,
     run_ai: bool = True,
+    user_id: ObjectId | None = None,
 ) -> dict[str, Any]:
     """Post-import breakdown + optional LLM categorization of remaining Other rows."""
     from collections import Counter
@@ -967,7 +1031,8 @@ def _analyze_import_batch(
                 transactions,
                 limit=min(50, max(other_count, 10)),
                 use_llm=False,
-                merchant_memory=_load_merchant_memory(),
+                merchant_memory=_load_merchant_memory(user_id=user_id),
+                user_id=user_id,
             )
             llm_updated = int(result.get("updated") or 0)
             llm_note = (
@@ -1086,6 +1151,13 @@ class LinkedAccountCreate(BaseModel):
 @app.post("/auth/login")
 def auth_login(request: Request, payload: LoginPayload):
     enforce_rate_limit(request, bucket="auth_login", limit=20, window_sec=60)
+    enforce_rate_limit(
+        request,
+        bucket="auth_login_email",
+        limit=10,
+        window_sec=300,
+        key=(payload.email or "").strip().lower(),
+    )
     user = authenticate_user(users_col, payload.email, payload.password)
     token = create_access_token(user_id=str(user["_id"]), email=str(user.get("email") or ""))
     return {
@@ -1101,7 +1173,7 @@ def auth_register(request: Request, payload: RegisterPayload):
     required_code = (os.getenv("SIGNUP_CODE") or "").strip()
     if required_code:
         given = (payload.signup_code or "").strip()
-        if not given or given != required_code:
+        if not given or not secrets.compare_digest(given.encode(), required_code.encode()):
             raise HTTPException(status_code=403, detail="Invite code required or incorrect")
     user = register_user(users_col, payload.email, payload.password)
     ensure_default_linked_account(linked_accounts_col, user_id=user["_id"])
@@ -1919,6 +1991,7 @@ async def _ingest_sms_request(
             learned_facts=user_learned_facts,
             goals_col=planning_goals,
             transactions=transactions,
+            user_id=_sms_uid,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: advisor live nudge skipped: {exc}")
@@ -2204,6 +2277,7 @@ async def _ingest_email_request(
             learned_facts=user_learned_facts,
             goals_col=planning_goals,
             transactions=transactions,
+            user_id=_sms_uid,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: advisor live nudge skipped: {exc}")
@@ -2251,8 +2325,14 @@ async def resend_inbound_webhook(request: Request):
             status_code=503,
             detail="Resend inbound is not configured (set RESEND_INBOUND_DOMAIN on the server)",
         )
+    body = await request.body()
+    if RESEND_WEBHOOK_SECRET:
+        if not verify_resend_signature(body, request.headers):
+            raise HTTPException(status_code=401, detail="Invalid webhook signature")
+    elif _ENV_NAME not in {"development", "dev", "local", "test"}:
+        print("WARNING: RESEND_WEBHOOK_SECRET unset — inbound email webhook is unauthenticated.")
     try:
-        payload = await request.json()
+        payload = json.loads(body or b"{}")
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail="Invalid JSON body") from exc
     if not isinstance(payload, dict):
@@ -2295,6 +2375,12 @@ async def resend_inbound_webhook(request: Request):
 
     try:
         full = fetch_received_email(email_id)
+        # The webhook body is untrusted until verified; route by the fetched email's own recipients.
+        fetched_to = full.get("to") or []
+        if isinstance(fetched_to, str):
+            fetched_to = [fetched_to]
+        if fetched_to and token_from_recipients(fetched_to) != token:
+            raise RuntimeError("fetched email recipient does not match webhook recipient")
         fields = fields_from_resend_received(full)
     except Exception as exc:  # noqa: BLE001
         _log_webhook_event(
@@ -3366,6 +3452,7 @@ def ai_ask(request: Request, payload: AiAskPayload):
             settings=app_settings,
             learned_facts=user_learned_facts,
             goals_col=planning_goals,
+            user_id=uid,
         )
     except LLMError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -3410,6 +3497,7 @@ def ai_monthly_summary(
             settings=app_settings,
             learned_facts=user_learned_facts,
             goals_col=planning_goals,
+            user_id=uid,
         )
     except LLMError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -3454,6 +3542,7 @@ def ai_anomalies(
             settings=app_settings,
             learned_facts=user_learned_facts,
             goals_col=planning_goals,
+            user_id=uid,
         )
     except LLMError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -3504,6 +3593,7 @@ def ai_tally(
                 settings=app_settings,
                 learned_facts=user_learned_facts,
                 goals_col=planning_goals,
+                user_id=uid,
             )
         except LLMError as exc:
             raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -3676,6 +3766,7 @@ def ai_disambiguate_transfers(
             provider_name=provider,
             settings=app_settings,
             learned_facts=user_learned_facts,
+            user_id=uid,
         )
     except LLMError as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
@@ -3792,7 +3883,7 @@ def review_transfer_suggestion(request: Request, txn_id: str, payload: TransferR
             )
 
     transfer_suggestions.update_one(
-        {"txn_id": txn_id},
+        {"txn_id": txn_id, "user_id": uid},
         {"$set": {"status": "approved", "reviewed_at": now, "applied_category": category}},
     )
     return {"ok": True, "action": "approve", "category": category}
@@ -3803,9 +3894,9 @@ def review_transfer_suggestion(request: Request, txn_id: str, payload: TransferR
 
 def _report_settings(user_id: ObjectId | None = None) -> dict[str, Any]:
     if user_id is not None:
+        # No fallback to the legacy global doc: it holds the original owner's
+        # recipient address, and the cron job would mail other users' reports there.
         doc = app_settings.find_one({"_id": _settings_id("monthly_report", user_id)}) or {}
-        if not doc:
-            doc = app_settings.find_one({"_id": "monthly_report"}) or {}
     else:
         doc = app_settings.find_one({"_id": "monthly_report"}) or {}
     return {
@@ -4411,9 +4502,11 @@ def planning_put_settings(request: Request, payload: PlanningSettingsPayload):
         user_id=uid,
     )
     if payload.bucket_pcts is not None:
+        # Lock this user's plan only (this used to write the shared global doc).
         app_settings.update_one(
-            {"_id": "planning"},
-            {"$set": {"personal_plan_locked": True}},
+            {"_id": _settings_id("planning", uid)},
+            {"$set": {"personal_plan_locked": True, "user_id": uid}},
+            upsert=True,
         )
     return get_planning_settings(app_settings, user_id=uid)
 
@@ -4482,10 +4575,10 @@ def planning_goals_reorder(request: Request, payload: GoalReorderPayload):
         except InvalidId:
             continue
         planning_goals.update_one(
-            {"_id": oid, "status": {"$ne": "deleted"}},
+            {"_id": oid, "user_id": uid, "status": {"$ne": "deleted"}},
             {"$set": {"priority": idx, "updated_at": now}},
         )
-    return planning_summary()
+    return planning_summary(request, month=None)
 
 
 @app.patch("/planning/goals/{goal_id}")
@@ -4575,6 +4668,7 @@ def planning_goal_contribute(request: Request, goal_id: str, payload: GoalContri
         settings=app_settings,
         learned_facts=user_learned_facts,
         goals_col=planning_goals,
+        user_id=uid,
     )
     return {"goal": goal, "advisor_comment": comment}
 
@@ -4606,6 +4700,7 @@ def planning_goal_complete(request: Request, goal_id: str, payload: GoalComplete
         settings=app_settings,
         learned_facts=user_learned_facts,
         goals_col=planning_goals,
+        user_id=uid,
     )
     return {
         "goal": serialize_goal(updated or doc),

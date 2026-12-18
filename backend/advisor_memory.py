@@ -188,7 +188,7 @@ def maybe_append_goal_milestone(
         if progress_pct > hit + 5:
             # Check if memory already exists for this milestone
             key = f"goal_ms:{goal_name}:{hit}"
-            if memories.find_one({"dedupe_key": key}):
+            if memories.find_one({"dedupe_key": key, "user_id": user_id}):
                 return None
             # Far past — only write if never recorded
             pass
@@ -223,21 +223,30 @@ def maybe_append_commitment(
     )
 
 
-def get_memory_by_dedupe(memories: Collection, dedupe_key: str) -> dict[str, Any] | None:
+def _require_owner(user_id: Any) -> Any:
+    if user_id is None:
+        raise ValueError("advisor memory lookups require a user_id")
+    return user_id
+
+
+def get_memory_by_dedupe(
+    memories: Collection, dedupe_key: str, *, user_id: Any = None
+) -> dict[str, Any] | None:
     if not dedupe_key:
         return None
-    doc = memories.find_one({"dedupe_key": dedupe_key})
+    doc = memories.find_one({"dedupe_key": dedupe_key, "user_id": _require_owner(user_id)})
     return _serialize(doc) if doc else None
 
 
-def is_nudge_answered(memories: Collection, dedupe_key: str) -> bool:
+def is_nudge_answered(memories: Collection, dedupe_key: str, *, user_id: Any = None) -> bool:
     """True when the user already answered this ask (or we stored a matching answer)."""
     if not dedupe_key:
         return False
-    doc = memories.find_one({"dedupe_key": dedupe_key})
+    owner = _require_owner(user_id)
+    doc = memories.find_one({"dedupe_key": dedupe_key, "user_id": owner})
     if doc and (doc.get("meta") or {}).get("answered"):
         return True
-    answered = memories.find_one({"dedupe_key": f"{dedupe_key}:answered"})
+    answered = memories.find_one({"dedupe_key": f"{dedupe_key}:answered", "user_id": owner})
     return answered is not None
 
 
@@ -248,12 +257,13 @@ def mark_nudge_answered(
     answer: str,
     summary: str,
     meta: dict[str, Any] | None = None,
+    user_id: Any = None,
 ) -> dict[str, Any] | None:
     """Mark the original ask as answered and write a durable 'user_told' continuity note."""
     answer_n = (answer or "").strip()
     if not dedupe_key or not answer_n:
         return None
-    doc = memories.find_one({"dedupe_key": dedupe_key})
+    doc = memories.find_one({"dedupe_key": dedupe_key, "user_id": _require_owner(user_id)})
     merged_meta = dict((doc or {}).get("meta") or {})
     merged_meta.update(meta or {})
     merged_meta["answered"] = True
@@ -278,10 +288,12 @@ def open_asks(
     *,
     kinds: tuple[str, ...] = ("credit_source", "spend_probe"),
     limit: int = 8,
+    user_id: Any = None,
 ) -> list[dict[str, Any]]:
     """Recent unanswered probes the user can still reply to."""
+    owner = _require_owner(user_id)
     rows = list(
-        memories.find({"kind": {"$in": list(kinds)}})
+        memories.find({"kind": {"$in": list(kinds)}, "user_id": owner})
         .sort("occurred_at", -1)
         .limit(limit * 2)
     )
@@ -291,7 +303,7 @@ def open_asks(
         if meta.get("answered"):
             continue
         key = doc.get("dedupe_key")
-        if key and memories.find_one({"dedupe_key": f"{key}:answered"}):
+        if key and memories.find_one({"dedupe_key": f"{key}:answered", "user_id": owner}):
             continue
         out.append(_serialize(doc))
         if len(out) >= limit:

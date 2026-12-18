@@ -23,6 +23,7 @@ def _persona_system(
     analytics: dict[str, Any] | None = None,
     goals_col: Any = None,
     planning_advisor: dict[str, Any] | None = None,
+    user_id: Any = None,
 ) -> tuple[str, dict[str, Any]]:
     """Return (system_prompt, severity_dict). Severity is deterministic."""
     try:
@@ -34,12 +35,14 @@ def _persona_system(
             learned_facts=learned_facts,
             planning_advisor=planning_advisor,
             goals_col=goals_col,
+            user_id=user_id,
         )
         prompt = build_persona_system_prompt(
             base,
             settings=settings,
             learned_facts=learned_facts,
             severity=severity,
+            user_id=user_id,
         )
         return prompt, severity
     except Exception as exc:  # noqa: BLE001
@@ -157,6 +160,7 @@ def ask(
     settings: Any = None,
     learned_facts: Any = None,
     goals_col: Any = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
     provider = get_provider(provider_name)
     context = build_finance_context(analytics)
@@ -166,6 +170,7 @@ def ask(
         learned_facts=learned_facts,
         analytics=analytics,
         goals_col=goals_col,
+        user_id=user_id,
     )
     user = (
         "Structured finance context (JSON):\n"
@@ -191,6 +196,7 @@ def monthly_summary(
     settings: Any = None,
     learned_facts: Any = None,
     goals_col: Any = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
     provider = get_provider(provider_name)
     context = build_finance_context(analytics)
@@ -200,6 +206,7 @@ def monthly_summary(
         learned_facts=learned_facts,
         analytics=analytics,
         goals_col=goals_col,
+        user_id=user_id,
     )
     user = (
         "Write a monthly personal finance briefing from this JSON context.\n"
@@ -221,6 +228,7 @@ def explain_anomalies(
     settings: Any = None,
     learned_facts: Any = None,
     goals_col: Any = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
     provider = get_provider(provider_name)
     alerts = analytics.get("alerts") or []
@@ -230,6 +238,7 @@ def explain_anomalies(
         learned_facts=learned_facts,
         analytics=analytics,
         goals_col=goals_col,
+        user_id=user_id,
     )
     context = {
         "alerts": [
@@ -370,6 +379,7 @@ def categorize_batch(
                     settings=settings,
                     learned_facts=learned_facts,
                     severity=sev,
+                    user_id=user_id,
                 )
             except Exception:
                 system = cat_base
@@ -437,6 +447,7 @@ def disambiguate_transfers(
     provider_name: str | None = None,
     settings: Any = None,
     learned_facts: Any = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
     """LLM classifies ambiguous debits as self-transfer vs spend. Suggestions only."""
     if not candidates:
@@ -480,6 +491,7 @@ def disambiguate_transfers(
             settings=settings,
             learned_facts=learned_facts,
             severity=sev,
+            user_id=user_id,
         )
     except Exception:
         system = cat_base

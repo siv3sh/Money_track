@@ -11,6 +11,8 @@ from datetime import datetime, timezone
 from typing import Any
 from unittest.mock import MagicMock
 
+from bson import ObjectId
+
 from advisor_persona import (
     build_chat_system_prompt,
     _profile_grounding_block,
@@ -143,6 +145,7 @@ class AdvisorGoldenLeakTests(unittest.TestCase):
             analytics=analytics,
             transactions=txn,
             learned_facts=None,
+            user_id=ObjectId(),
         )
         self.assertEqual(mood.get("mood"), "salary_happy")
         headline = mood.get("headline") or ""
@@ -205,6 +208,7 @@ class AdvisorGoldenLeakTests(unittest.TestCase):
                 "reasons": ["Subscription 'Rentomojo' status=price_up"],
             },
             analytics={"overview": {"lifestyle_spend": 20000, "salary_total": 0}},
+            user_id=ObjectId(),
         )
         headline = briefing.get("headline") or ""
         self.assertIn("Rentomojo", headline)
@@ -226,6 +230,7 @@ class AdvisorGoldenLeakTests(unittest.TestCase):
                 "reasons": ["Discretionary overshoot ₹4,200"],
             },
             analytics={"overview": {"lifestyle_spend": 20000, "salary_total": 0}},
+            user_id=ObjectId(),
         )
         headline = briefing.get("headline") or ""
         self.assertIn("Discretionary overshoot", headline)

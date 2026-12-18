@@ -65,6 +65,13 @@ uvicorn main:app --reload --port 8000
 
 Docs: http://localhost:8000/docs
 
+Tests (no database needed; API tests use an in-memory Mongo):
+
+```bash
+pip install -r requirements-dev.txt
+ENV=test python -m pytest -q
+```
+
 | Method | Path | Auth | Notes |
 |--------|------|------|-------|
 | `POST` | `/sms-webhook` | `X-API-Key` | `{ sender, body, timestamp? }` — `timestamp` is epoch millis |

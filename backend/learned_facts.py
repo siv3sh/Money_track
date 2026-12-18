@@ -56,6 +56,14 @@ DEFAULT_DRIFT_THRESHOLD_PP = 10.0
 NON_LIFESTYLE = frozenset({"Transfers", "Investments", "Income"})
 
 
+def _require_owner(user_id: Any) -> Any:
+    """Every facts/events query is per-user. Refuse to run one without an owner,
+    because an unscoped query would read or write every user's data."""
+    if user_id is None:
+        raise ValueError("learned_facts requires a user_id")
+    return user_id
+
+
 def _now() -> datetime:
     return datetime.now(timezone.utc)
 
@@ -168,8 +176,7 @@ def _plain_language(doc: dict[str, Any]) -> str:
 
 def list_facts(facts: Collection, *, user_id: Any = None) -> list[dict[str, Any]]:
     q: dict[str, Any] = {}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     rows = [serialize_fact(d) for d in facts.find(q).sort("last_confirmed_at", -1)]
     rows.sort(key=lambda r: (r.get("group") or "", r.get("key") or ""))
     return rows
@@ -178,8 +185,7 @@ def list_facts(facts: Collection, *, user_id: Any = None) -> list[dict[str, Any]
 def get_fact_map(facts: Collection, *, user_id: Any = None) -> dict[str, dict[str, Any]]:
     out: dict[str, dict[str, Any]] = {}
     q: dict[str, Any] = {}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     for d in facts.find(q):
         ft = str(d.get("fact_type") or "")
         key = str(d.get("key") or "")
@@ -191,8 +197,7 @@ def get_fact_map(facts: Collection, *, user_id: Any = None) -> dict[str, dict[st
 def merchant_category_overrides(facts: Collection, *, user_id: Any = None) -> dict[str, str]:
     memory: dict[str, str] = {}
     q: dict[str, Any] = {"fact_type": {"$in": ["category_intent", "merchant_correction"]}}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     for d in facts.find(q):
         key = str(d.get("key") or "").strip().lower()
         val = str(d.get("value") or "").strip()
@@ -205,8 +210,7 @@ def income_profile_from_facts(facts: Collection, *, user_id: Any = None) -> dict
     """Structured salary profile from income_profile facts."""
     out: dict[str, Any] = {}
     q: dict[str, Any] = {"fact_type": "income_profile"}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     for d in facts.find(q):
         key = str(d.get("key") or "").strip().lower()
         if not key:
@@ -273,8 +277,7 @@ def people_patterns_from_facts(
     out: list[tuple[str, str]] = []
     seen: set[str] = set()
     q: dict[str, Any] = {"fact_type": "people_relation"}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     for d in facts.find(q):
         key = str(d.get("key") or "").strip()
         val = str(d.get("value") or "").strip()
@@ -387,8 +390,7 @@ def advisor_profile_from_facts(facts: Collection | None, *, user_id: Any = None)
         return out
     trained: list[str] = []
     q: dict[str, Any] = {"fact_type": "advisor_profile"}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     for d in facts.find(q):
         key = str(d.get("key") or "").strip().lower()
         if not key:
@@ -438,8 +440,7 @@ def advisor_training_status(facts: Collection | None, *, user_id: Any = None) ->
 def budget_targets_from_facts(facts: Collection, *, user_id: Any = None) -> dict[str, float]:
     out: dict[str, float] = {}
     q: dict[str, Any] = {"fact_type": "budget_target"}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     for d in facts.find(q):
         key = str(d.get("key") or "").strip()
         try:
@@ -454,8 +455,7 @@ def budget_targets_from_facts(facts: Collection, *, user_id: Any = None) -> dict
 def drift_thresholds_from_facts(facts: Collection, *, user_id: Any = None) -> dict[str, float]:
     out: dict[str, float] = {}
     q: dict[str, Any] = {"fact_type": "risk_tolerance"}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     for d in facts.find(q):
         key = str(d.get("key") or "").strip()
         try:
@@ -470,8 +470,7 @@ def drift_thresholds_from_facts(facts: Collection, *, user_id: Any = None) -> di
 def one_off_fingerprints(facts: Collection, *, user_id: Any = None) -> set[str]:
     ids: set[str] = set()
     q: dict[str, Any] = {"fact_type": "one_off_context"}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     for d in facts.find(q):
         meta = d.get("meta") or {}
         tid = meta.get("txn_id") or d.get("key")
@@ -489,8 +488,7 @@ def one_off_fingerprints(facts: Collection, *, user_id: Any = None) -> set[str]:
 def planned_spend_keys(facts: Collection, *, user_id: Any = None) -> set[str]:
     keys: set[str] = set()
     q: dict[str, Any] = {"fact_type": "spending_intent"}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     for d in facts.find(q):
         if str(d.get("value") or "").lower() in {"planned", "trip", "event"}:
             keys.add(str(d.get("key") or ""))
@@ -525,11 +523,9 @@ def upsert_fact(
         "plain_language": plain_language,
         "last_confirmed_at": now,
     }
-    if user_id is not None:
-        doc["user_id"] = user_id
+    doc["user_id"] = _require_owner(user_id)
     lookup: dict[str, Any] = {"fact_type": fact_type, "key_norm": key_s.lower()}
-    if user_id is not None:
-        lookup["user_id"] = user_id
+    lookup["user_id"] = _require_owner(user_id)
     existing = facts.find_one(lookup)
     if existing:
         facts.update_one(
@@ -559,8 +555,7 @@ def delete_fact(facts: Collection, fact_id: str, *, user_id: Any = None) -> bool
     except InvalidId:
         return False
     q: dict[str, Any] = {"_id": oid}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     return facts.delete_one(q).deleted_count > 0
 
 
@@ -580,8 +575,7 @@ def update_fact(
     except InvalidId:
         return None
     q: dict[str, Any] = {"_id": oid}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     doc = facts.find_one(q)
     if not doc:
         return None
@@ -598,8 +592,7 @@ def _events_this_week(events: Collection, *, user_id: Any = None) -> int:
     """Count distinct questions interacted with this week (shown or answered)."""
     since = _now() - timedelta(days=7)
     q: dict[str, Any] = {"at": {"$gte": since}, "action": {"$in": ["shown", "answered"]}}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     ids = events.distinct("question_id", q)
     return len(ids)
 
@@ -607,8 +600,7 @@ def _events_this_week(events: Collection, *, user_id: Any = None) -> int:
 def _already_shown_this_week(events: Collection, qid: str, *, user_id: Any = None) -> bool:
     since = _now() - timedelta(days=7)
     q: dict[str, Any] = {"question_id": qid, "action": "shown", "at": {"$gte": since}}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     return (
         events.count_documents(q)
         > 0
@@ -618,8 +610,7 @@ def _already_shown_this_week(events: Collection, qid: str, *, user_id: Any = Non
 def _recently_skipped(events: Collection, qid: str, *, user_id: Any = None) -> bool:
     since = _now() - timedelta(days=SKIP_COOLDOWN_DAYS)
     q: dict[str, Any] = {"question_id": qid, "action": "skipped", "at": {"$gte": since}}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     return events.count_documents(q) > 0
 
 
@@ -639,8 +630,7 @@ def log_event(
         "key": key,
         "at": _now(),
     }
-    if user_id is not None:
-        doc["user_id"] = user_id
+    doc["user_id"] = _require_owner(user_id)
     events.insert_one(doc)
 
 
@@ -763,7 +753,7 @@ def generate_questions(
     cat_monthly = (
         analytics.get("lifestyle_category_monthly") or analytics.get("category_monthly") or []
     )
-    planned = planned_spend_keys(facts)
+    planned = planned_spend_keys(facts, user_id=user_id)
 
     # b) Spending intent — category MoM deviation > 30%
     if cat_monthly:
@@ -974,6 +964,7 @@ def generate_questions(
                 action="shown",
                 fact_type=c["fact_type"],
                 key=c["key"],
+                user_id=user_id,
             )
         c["skip_label"] = "Not sure / Skip"
     return chosen
@@ -1083,8 +1074,7 @@ def skip_question(events: Collection, question: dict[str, Any], *, user_id: Any 
 
 def facts_for_ai_context(facts: Collection, *, user_id: Any = None) -> list[dict[str, str]]:
     q: dict[str, Any] = {}
-    if user_id is not None:
-        q["user_id"] = user_id
+    q["user_id"] = _require_owner(user_id)
     return [
         {
             "type": str(d.get("fact_type")),

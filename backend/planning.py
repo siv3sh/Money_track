@@ -126,9 +126,8 @@ def _planning_settings_id(user_id: Any | None = None) -> str:
 
 
 def get_planning_settings(settings: Collection, *, user_id: Any = None) -> dict[str, Any]:
+    # Per-user doc only; the legacy global doc is copied to the owner at startup.
     doc = settings.find_one({"_id": _planning_settings_id(user_id)}) or {}
-    if not doc and user_id is not None:
-        doc = settings.find_one({"_id": SETTINGS_ID}) or {}
     pcts = normalize_bucket_pcts(doc.get("bucket_pcts"))
     cat_map = normalize_category_map(doc.get("category_buckets"))
     return {
@@ -502,6 +501,7 @@ def temptation_label(
     merchants: list[dict[str, Any]] | None = None,
     transactions: Collection | None = None,
     category_map: dict[str, str] | None = None,
+    user_id: Any = None,
 ) -> str:
     """Soft spot if trained; else top discretionary merchant/category from live data."""
     soft = (profile or {}).get("soft_spot")
@@ -513,7 +513,7 @@ def temptation_label(
                 name = str(m.get("name") or "").strip()
                 if name:
                     return name
-    if transactions is not None:
+    if transactions is not None and user_id is not None:
         now = _now()
         start = datetime(now.year, now.month, 1, tzinfo=timezone.utc)
         live = load_discretionary_merchants(
@@ -522,6 +522,7 @@ def temptation_label(
             now,
             category_map=category_map or DEFAULT_CATEGORY_BUCKETS,
             limit=4,
+            user_id=user_id,
         )
         for m in live:
             if not m.get("protected"):
@@ -1034,12 +1035,13 @@ def build_advisor(
     personalization_note: str | None = None,
     learned_facts: Collection | None = None,
     persona_settings: Collection | None = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
     """Money-planning advisor briefing: coach + methods + payday plan."""
     income = float(framework.get("income_base") or 0)
     template = framework.get("template") or {}
     actual = framework.get("actual") or {}
-    profile = advisor_profile_from_facts(learned_facts)
+    profile = advisor_profile_from_facts(learned_facts, user_id=user_id)
     invest_rate = (
         round(float(actual.get("Investments") or 0) / income * 100, 1) if income else 0.0
     )
@@ -1177,7 +1179,7 @@ def build_advisor(
 
         sens = 50
         if persona_settings is not None:
-            sens = int(get_advisor_persona_settings(persona_settings)["strictness_sensitivity"])
+            sens = int(get_advisor_persona_settings(persona_settings, user_id=user_id)["strictness_sensitivity"])
         advisor_severity = compute_advisor_severity(
             planning_advisor={"cut_to_unlock": unlock},
             goal_docs=goals,
@@ -1692,6 +1694,7 @@ def list_goals_enriched(
             personalization_note=personalization_note,
             learned_facts=learned_facts,
             persona_settings=persona_settings,
+            user_id=user_id,
         ),
     }
 
