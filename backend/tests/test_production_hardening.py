@@ -13,70 +13,12 @@ import os
 import subprocess
 import sys
 import time
-from pathlib import Path
 
+import mongomock
 import pytest
 
-mongomock = pytest.importorskip("mongomock")
-
-BACKEND = Path(__file__).resolve().parents[1]
-OWNER_EMAIL = "owner@example.com"
-OWNER_PASSWORD = "owner-password-123"
-
-
-@pytest.fixture(scope="module")
-def app_main():
-    import pymongo
-
-    os.environ.update(
-        ENV="test",
-        MONGO_URI="mongodb://mock",
-        API_KEY="k" * 40,
-        SEED_USER_EMAIL=OWNER_EMAIL,
-        SEED_USER_PASSWORD=OWNER_PASSWORD,
-    )
-    for var in ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_SECRET_KEY", "STRIPE_SECRET_KEY"):
-        os.environ.pop(var, None)
-    real_client = pymongo.MongoClient
-    pymongo.MongoClient = mongomock.MongoClient
-    try:
-        sys.modules.pop("main", None)
-        import main  # noqa: PLC0415
-
-        yield main
-    finally:
-        pymongo.MongoClient = real_client
-
-
-@pytest.fixture(scope="module")
-def client(app_main):
-    from fastapi.testclient import TestClient
-
-    return TestClient(app_main.app)
-
-
-def _login(client, email, password, ip):
-    r = client.post(
-        "/auth/login",
-        json={"email": email, "password": password},
-        headers={"X-Forwarded-For": ip},
-    )
-    assert r.status_code == 200, r.text
-    return r.json()["access_token"]
-
-
-def _register(client, email, password="other-password-123"):
-    r = client.post(
-        "/auth/register",
-        json={"email": email, "password": password},
-        headers={"X-Forwarded-For": f"10.1.0.{abs(hash(email)) % 200}"},
-    )
-    assert r.status_code == 200, r.text
-    return r.json()["access_token"]
-
-
-def _auth(token):
-    return {"Authorization": f"Bearer {token}"}
+from tests.conftest import BACKEND, OWNER_EMAIL, OWNER_PASSWORD
+from tests.conftest import auth as _auth, login as _login, register as _register
 
 
 def test_advisor_does_not_leak_other_users_profile(app_main, client):

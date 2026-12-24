@@ -28,7 +28,8 @@ def _as_utc(dt: datetime | None) -> datetime:
 
 
 def _serialize(doc: dict[str, Any]) -> dict[str, Any]:
-    out = {k: v for k, v in doc.items() if k != "_id"}
+    # user_id is a raw ObjectId: leaving it in made every credit-card SMS answer 500
+    out = {k: v for k, v in doc.items() if k not in {"_id", "user_id"}}
     out["id"] = str(doc.get("_id"))
     for key in ("as_of", "updated_at", "created_at"):
         val = out.get(key)

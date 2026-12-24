@@ -596,15 +596,6 @@ export interface StatementImportResult {
     confidence?: number
     reason?: string
   }>
-  likely_duplicates?: Array<{
-    incoming_merchant: string
-    amount: number
-    type: string
-    received_at: string | null
-    matched_existing_source?: string
-    matched_existing_merchant?: string
-    reason: string
-  }>
 }
 
 export class PdfPasswordNeededError extends Error {

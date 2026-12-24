@@ -5,6 +5,7 @@ import json
 import re
 import secrets
 import time
+from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 
@@ -42,12 +43,17 @@ from agents.import_graph import (
     feedback_document_format,
     feedback_merchant_correction,
     run_import_pipeline,
+    bank_refs,
+    _fingerprint,
+    _ref_keys,
+    _soft_fingerprint,
 )
 from statement_parser import PdfPasswordRequired
 from rag.vector_store import get_vector_store
 from categorizer import CATEGORIES, apply_category
 from cc_payment_pairing import apply_cc_payoff_tags, scan_and_tag_payoffs
 from analytics import build_analytics
+from ist import IST
 from merchant_label import clean_merchant_label
 from indmoney_import import (
     TARGET_FIELDS,
@@ -533,9 +539,6 @@ except Exception as exc:  # noqa: BLE001
 _import_rag_cache: ImportRAG | None = None
 
 
-_import_rag_cache: ImportRAG | None = None
-
-
 def _get_import_rag(*, force_reload: bool = False) -> ImportRAG:
     global _import_rag_cache
     if _import_rag_cache is not None and not force_reload and len(_import_rag_cache) > 0:
@@ -558,21 +561,20 @@ def _cross_source_fingerprints(
     limit: int = 8000,
     *,
     user_id: ObjectId | None = None,
-) -> tuple[set[str], set[str]]:
-    """Build exact/soft fingerprint sets across SMS + statement + all sources."""
-    from agents.import_graph import _fingerprint, _soft_fingerprint
-
-    exact: set[str] = set()
-    soft: set[str] = set()
+) -> tuple[list[str], list[str]]:
+    """Exact/soft fingerprints across SMS + statement + all sources, one per stored row."""
+    exact: list[str] = []
+    soft: list[str] = []
     q: dict[str, Any] = {}
     if user_id is not None:
         q["user_id"] = user_id
     for doc in transactions.find(
         q,
         {"type": 1, "amount": 1, "received_at": 1, "raw_text": 1, "merchant": 1},
-    ).limit(limit):
-        exact.add(_fingerprint(doc))
-        soft.add(_soft_fingerprint(doc))
+    ).sort("received_at", DESCENDING).limit(limit):
+        exact.append(_fingerprint(doc))
+        exact.extend(_ref_keys(doc))
+        soft.append(_soft_fingerprint(doc))
     return exact, soft
 
 
@@ -670,6 +672,9 @@ def _run_statement_langgraph(
         }
         for r in (pipeline.get("review_queue") or [])[:40]
     ]
+    held = Counter(r.get("dup_status") for r in pipeline.get("review_queue") or [])
+    result["skipped_duplicates"] += held["exact"]
+    result["skipped_likely_duplicates"] = held["likely"]
     result["pipeline_stage"] = pipeline.get("stage")
     result["pipeline_stages"] = STAGE_ORDER
     # Parsed = all candidates (commit + held), not only auto-committed
@@ -745,59 +750,55 @@ class SmsPayload(BaseModel):
         return cleaned
 
 
-def _fingerprint(doc: dict[str, Any]) -> str:
-    """Cheap dedupe key for re-imports."""
-    ts = doc.get("received_at")
-    if isinstance(ts, datetime):
-        day = ts.strftime("%Y-%m-%d")
-    else:
-        day = str(ts)[:10]
-    return f"{doc.get('type')}|{doc.get('amount')}|{day}|{(doc.get('raw_text') or '')[:80]}"
+_REPEAT_WINDOW = timedelta(minutes=10)
 
 
-def _soft_fingerprint(doc: dict[str, Any]) -> str:
-    """Cross-source soft match: amount + day + type + cleaned merchant prefix."""
-    ts = doc.get("received_at")
-    if isinstance(ts, datetime):
-        day = ts.strftime("%Y-%m-%d")
-    else:
-        day = str(ts)[:10]
-    label = clean_merchant_label(doc.get("merchant"), fallback=doc.get("raw_text")).lower()
-    label = re.sub(r"[^a-z0-9]", "", label)[:18]
-    try:
-        amount = f"{coerce_amount(doc.get('amount'), 0.0) or 0.0:.2f}"
-    except (TypeError, ValueError):
-        amount = str(doc.get("amount"))
-    return f"{doc.get('type')}|{amount}|{day}|{label}"
+def _flat_text(doc: dict[str, Any]) -> str:
+    return " ".join(str(doc.get("raw_text") or "").split()).lower()
+
+
+def _as_utc(ts: datetime) -> datetime:
+    return ts.replace(tzinfo=timezone.utc) if ts.tzinfo is None else ts.astimezone(timezone.utc)
 
 
 def _find_duplicate_transaction(doc: dict[str, Any]) -> dict[str, Any] | None:
-    """Soft dedupe across SMS/email/statement so the same alert is not stored twice."""
+    """The stored row for this same payment, if an earlier SMS, email or statement had it.
+
+    Two teas for ₹20 at one stall are two payments. Matching on amount and shop alone
+    used to drop the second, so the bank reference decides first, and look-alikes only
+    count as one payment when they came through different channels.
+    """
     if doc.get("amount") is None or not doc.get("type"):
         return None
     ts = doc.get("received_at")
-    if not isinstance(ts, datetime):
-        return None
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    day_start = ts.astimezone(timezone.utc).replace(hour=0, minute=0, second=0, microsecond=0)
-    day_end = day_start + timedelta(days=1)
+    if not isinstance(ts, datetime) or doc.get("user_id") is None:
+        return None  # never cross-tenant dedupe without owner
+    ts = _as_utc(ts)
+    day_start = ts.astimezone(IST).replace(hour=0, minute=0, second=0, microsecond=0)
     q: dict[str, Any] = {
+        "user_id": doc["user_id"],
         "type": doc["type"],
         "amount": doc["amount"],
-        "received_at": {"$gte": day_start, "$lt": day_end},
+        # An alert can land just after midnight, or be resent when the phone is back online.
+        "received_at": {
+            "$gte": (day_start - timedelta(days=1)).astimezone(timezone.utc),
+            "$lt": (day_start + timedelta(days=2)).astimezone(timezone.utc),
+        },
     }
-    if doc.get("user_id") is None:
-        return None  # never cross-tenant dedupe without owner
-    q["user_id"] = doc["user_id"]
-    if doc.get("account_last4"):
-        q["account_last4"] = doc["account_last4"]
-    soft = _soft_fingerprint(doc)
-    for existing in transactions.find(q).sort("received_at", DESCENDING).limit(25):
-        if _soft_fingerprint(existing) == soft:
-            return existing
-        # Exact raw_text prefix match (same channel retry)
-        if (existing.get("raw_text") or "")[:80] == (doc.get("raw_text") or "")[:80]:
+    refs, text, soft = bank_refs(doc), _flat_text(doc), _soft_fingerprint(doc)
+    for existing in transactions.find(q).sort("received_at", DESCENDING).limit(100):
+        other_refs = bank_refs(existing)
+        if refs and other_refs:
+            if refs & other_refs:
+                return existing
+            continue
+        other_ts = existing.get("received_at")
+        gap = abs(_as_utc(other_ts) - ts) if isinstance(other_ts, datetime) else None
+        if existing.get("source") == doc.get("source"):
+            # No reference to compare: only an identical message moments later is a resend.
+            if _flat_text(existing) == text and gap is not None and gap <= _REPEAT_WINDOW:
+                return existing
+        elif _soft_fingerprint(existing) == soft:
             return existing
     return None
 
@@ -828,42 +829,22 @@ def _import_statement_docs(
         return {
             "imported": 0,
             "skipped_duplicates": 0,
-            "skipped_likely_duplicates": 0,
             "parsed": 0,
             "ids": [],
-            "likely_duplicates": [],
             "detected": profile,
             "analysis": None,
             "agent": agent_meta,
         }
 
-    exact: set[str] = set()
-    soft: set[str] = set()
-    soft_examples: dict[str, dict[str, Any]] = {}
-    existing_q: dict[str, Any] = {"user_id": user_id}
-    for doc in transactions.find(
-        existing_q,
-        {"type": 1, "amount": 1, "received_at": 1, "raw_text": 1, "merchant": 1, "source": 1},
-    ).limit(8000):
-        exact.add(_fingerprint(doc))
-        sk = _soft_fingerprint(doc)
-        soft.add(sk)
-        soft_examples.setdefault(
-            sk,
-            {
-                "existing_source": doc.get("source") or "unknown",
-                "merchant": clean_merchant_label(doc.get("merchant"), fallback=doc.get("raw_text")),
-                "amount": doc.get("amount"),
-                "type": doc.get("type"),
-            },
-        )
-
+    # Rows arrive already matched against the ledger by validation_dedup_agent.
     memory = _load_merchant_memory(user_id=user_id)
     rag = _get_import_rag()
+    # Loaded once: per-row lookups made a 300-line statement cost 900 database calls.
+    cards = list_credit_cards(credit_cards_col, user_id=user_id)
+    salary_needles = _load_salary_needles(user_id=user_id)
+    people_patterns = _load_people_patterns(user_id=user_id)
     to_insert: list[dict[str, Any]] = []
     skipped = 0
-    skipped_likely = 0
-    likely_duplicates: list[dict[str, Any]] = []
     for doc in docs:
         raw = f"{doc.get('raw_text') or ''} {doc.get('merchant') or ''}"
         amt = coerce_amount(doc.get("amount"))
@@ -879,39 +860,12 @@ def _import_statement_docs(
             skipped += 1
             continue
         doc["amount"] = amt
-        fp = _fingerprint(doc)
-        sk = _soft_fingerprint(doc)
-        if fp in exact:
-            skipped += 1
-            continue
-        if sk in soft:
-            skipped_likely += 1
-            example = soft_examples.get(sk) or {}
-            if len(likely_duplicates) < 25:
-                likely_duplicates.append(
-                    {
-                        "incoming_merchant": clean_merchant_label(
-                            doc.get("merchant"), fallback=doc.get("raw_text")
-                        ),
-                        "amount": doc.get("amount"),
-                        "type": doc.get("type"),
-                        "received_at": doc.get("received_at").isoformat()
-                        if isinstance(doc.get("received_at"), datetime)
-                        else doc.get("received_at"),
-                        "matched_existing_source": example.get("existing_source"),
-                        "matched_existing_merchant": example.get("merchant"),
-                        "reason": "Same amount, date, type, and similar merchant across sources",
-                    }
-                )
-            continue
-        exact.add(fp)
-        soft.add(sk)
         apply_category(
             doc,
             memory,
-            credit_card_accounts=list_credit_cards(credit_cards_col, user_id=user_id),
-            salary_needles=_load_salary_needles(user_id=user_id),
-            people_patterns=_load_people_patterns(user_id=user_id),
+            credit_card_accounts=cards,
+            salary_needles=salary_needles,
+            people_patterns=people_patterns,
         )
         # Second-pass RAG for remaining Other rows
         if (doc.get("category") or "Other") == "Other":
@@ -922,9 +876,7 @@ def _import_statement_docs(
             if suggestion:
                 doc["category"] = suggestion["category"]
                 doc["category_source"] = f"rag:{suggestion['source']}"
-                apply_cc_payoff_tags(
-                    doc, list_credit_cards(credit_cards_col, user_id=user_id)
-                )
+                apply_cc_payoff_tags(doc, cards)
                 doc["category_confidence"] = suggestion["confidence"]
         doc.pop("_investment_hint", None)
         if user_id is not None:
@@ -945,7 +897,6 @@ def _import_statement_docs(
                     "kind": "statement",
                     "imported": len(ids),
                     "skipped_duplicates": skipped,
-                    "skipped_likely_duplicates": skipped_likely,
                     "parsed": len(docs),
                     "detected": profile,
                     "agent": agent_meta,
@@ -977,10 +928,8 @@ def _import_statement_docs(
     return {
         "imported": len(ids),
         "skipped_duplicates": skipped,
-        "skipped_likely_duplicates": skipped_likely,
         "parsed": len(docs),
         "ids": ids,
-        "likely_duplicates": likely_duplicates,
         "detected": profile,
         "analysis": analysis,
         "agent": agent_meta,
@@ -995,8 +944,6 @@ def _analyze_import_batch(
     user_id: ObjectId | None = None,
 ) -> dict[str, Any]:
     """Post-import breakdown + optional LLM categorization of remaining Other rows."""
-    from collections import Counter
-
     by_category: Counter[str] = Counter()
     by_card: Counter[str] = Counter()
     debit = 0.0
@@ -2110,7 +2057,6 @@ async def _ingest_email_request(
     forced: dict[str, str] | None = None,
 ) -> dict:
     from email_ingest import normalize_email_payload, parse_bank_email
-    from agents.import_graph import _fingerprint
 
     if forced:
         fields = {
@@ -2660,13 +2606,17 @@ def delete_transaction(request: Request, txn_id: str):
 def _parse_optional_date(value: str | None, end_of_day: bool = False) -> datetime | None:
     if not value:
         return None
+    value = value.strip()
     try:
         dt = datetime.fromisoformat(value.replace("Z", "+00:00"))
     except ValueError:
         try:
-            dt = datetime.strptime(value.strip()[:10], "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            value = value[:10]
+            dt = datetime.strptime(value, "%Y-%m-%d")
         except ValueError as exc:
             raise HTTPException(status_code=400, detail=f"Invalid date: {value}") from exc
+    if len(value) <= 10:
+        dt = dt.replace(tzinfo=IST)  # a bare date from the app is a day in India
     if end_of_day and dt.hour == 0 and dt.minute == 0 and dt.second == 0:
         dt = dt.replace(hour=23, minute=59, second=59, microsecond=999000)
     if dt.tzinfo is None:

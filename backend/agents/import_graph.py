@@ -9,14 +9,16 @@ import csv
 import io
 import json
 import re
+from collections import Counter
 from datetime import datetime, timezone
-from typing import Any, Literal, Optional, TypedDict
+from typing import Any, Iterable, Literal, Optional, TypedDict
 
 from langgraph.graph import END, StateGraph
 
 from categorizer import CATEGORIES, apply_category, categorize
 from indmoney_import import HEADER_ALIASES as IND_ALIASES
 from indmoney_import import TARGET_FIELDS, suggest_mapping
+from ist import ist_day
 from llm import LLMError, extract_json, get_provider
 from merchant_label import clean_merchant_label
 from parser import coerce_amount, is_bank_ref_narration, is_phantom_bank_ref_amount
@@ -563,8 +565,10 @@ def validation_dedup_agent(state: ImportGraphState) -> ImportGraphState:
     """Cross-source dedup fingerprints + anomaly flags. Existing keys injected by runner."""
     flow = state.get("flow") or "statement"
     rows = list(state.get("rows") or [])
-    exact: set[str] = set(state.get("_exact_fps") or [])
-    soft: set[str] = set(state.get("_soft_fps") or [])
+    # Counts, not sets: two real payments of the same amount to the same shop on one
+    # day are two rows. Each stored transaction cancels out one row of the file.
+    exact = Counter(state.get("_exact_fps") or [])
+    soft = Counter(state.get("_soft_fps") or [])
     commit: list[dict[str, Any]] = []
     review: list[dict[str, Any]] = []
     anomalies: list[dict[str, Any]] = []
@@ -590,18 +594,19 @@ def validation_dedup_agent(state: ImportGraphState) -> ImportGraphState:
         if flow == "statement":
             fp = _fingerprint(item)
             sk = _soft_fingerprint(item)
-            if fp in exact:
+            if exact[fp] > 0 or any(exact[key] > 0 for key in _ref_keys(item)):
+                exact[fp] -= 1
+                soft[sk] -= 1
                 skipped_exact += 1
                 item["dup_status"] = "exact"
                 review.append({**item, "review_reason": "exact_duplicate"})
                 continue
-            if sk in soft:
+            if soft[sk] > 0:
+                soft[sk] -= 1
                 skipped_soft += 1
                 item["dup_status"] = "likely"
                 review.append({**item, "review_reason": "likely_cross_source_duplicate"})
                 continue
-            exact.add(fp)
-            soft.add(sk)
 
             # Anomalies
             amt = coerce_amount(item.get("amount")) or 0.0
@@ -657,9 +662,21 @@ def validation_dedup_agent(state: ImportGraphState) -> ImportGraphState:
     }
 
 
+_BANK_REF_RE = re.compile(r"(?<!\d)\d{12}(?!\d)")
+
+
+def bank_refs(doc: dict[str, Any]) -> set[str]:
+    """12-digit UPI/IMPS references. The same payment carries the same one everywhere."""
+    return set(_BANK_REF_RE.findall(str(doc.get("raw_text") or "")))
+
+
+def _ref_keys(doc: dict[str, Any]) -> list[str]:
+    amount = coerce_amount(doc.get("amount"), 0.0) or 0.0
+    return [f"ref|{doc.get('type')}|{amount:.2f}|{ref}" for ref in bank_refs(doc)]
+
+
 def _fingerprint(doc: dict[str, Any]) -> str:
-    ts = doc.get("received_at")
-    day = ts.strftime("%Y-%m-%d") if isinstance(ts, datetime) else str(ts)[:10]
+    day = ist_day(doc.get("received_at"))
     raw = (doc.get("raw_text") or "")[:80].lower()
     try:
         amount = f"{coerce_amount(doc.get('amount'), 0.0) or 0.0:.2f}"
@@ -669,8 +686,7 @@ def _fingerprint(doc: dict[str, Any]) -> str:
 
 
 def _soft_fingerprint(doc: dict[str, Any]) -> str:
-    ts = doc.get("received_at")
-    day = ts.strftime("%Y-%m-%d") if isinstance(ts, datetime) else str(ts)[:10]
+    day = ist_day(doc.get("received_at"))
     label = clean_merchant_label(doc.get("merchant"), fallback=doc.get("raw_text")).lower()
     label = re.sub(r"[^a-z0-9]", "", label)[:18]
     try:
@@ -764,8 +780,8 @@ def run_import_pipeline(
     bank: str | None = None,
     pdf_password: str | None = None,
     merchant_memory: dict[str, str] | None = None,
-    exact_fps: set[str] | None = None,
-    soft_fps: set[str] | None = None,
+    exact_fps: Iterable[str] | None = None,
+    soft_fps: Iterable[str] | None = None,
     column_mapping: dict[str, Any] | None = None,
     mongo_db: Any | None = None,
 ) -> dict[str, Any]:

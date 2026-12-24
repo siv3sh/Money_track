@@ -450,42 +450,6 @@ export function ImportPage() {
           ) : null}
         </section>
       ) : null}
-
-      {result?.likely_duplicates?.length ? (
-        <section className="elev-sheet mt-5 max-w-3xl overflow-hidden">
-          <div className="border-b border-[var(--border)] px-4 py-3">
-            <h3 className="text-sm font-semibold">Likely cross-source duplicates (skipped)</h3>
-            <p className="text-xs text-[var(--muted)]">
-              Same amount, date, type, and similar merchant as an existing SMS/statement row
-            </p>
-          </div>
-          <ul className="passbook-list">
-            {result.likely_duplicates.map((d, i) => (
-              <li key={i} className="passbook-row flex flex-wrap items-start justify-between gap-3 px-4 py-3">
-                <div className="flex min-w-0 gap-3">
-                  <span className="ledger-rail__bar ledger-rail__bar--credit mt-1 self-stretch" aria-hidden />
-                  <div>
-                    <p className="text-[10px] font-semibold uppercase tracking-wide text-[var(--credit)]">
-                      Skipped · commit-safe
-                    </p>
-                    <p className="font-medium">{d.incoming_merchant}</p>
-                    <p className="text-xs text-[var(--muted)]">
-                      Matched {d.matched_existing_merchant || 'existing'} · source{' '}
-                      {d.matched_existing_source || 'unknown'}
-                    </p>
-                  </div>
-                </div>
-                <div className="text-right text-xs text-[var(--muted)]">
-                  <p className="font-mono font-medium tabular-nums text-[var(--text)]">
-                    {formatINR(Number(d.amount) || 0)} · {d.type}
-                  </p>
-                  <p>{d.received_at ? String(d.received_at).slice(0, 10) : '—'}</p>
-                </div>
-              </li>
-            ))}
-          </ul>
-        </section>
-      ) : null}
     </div>
   )
 }
