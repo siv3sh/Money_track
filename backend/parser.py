@@ -20,6 +20,11 @@ class Transaction(TypedDict):
 
 
 AMOUNT_RE = re.compile(r"(?:Rs\.?|INR|₹)\s*([\d,]+(?:\.\d{1,2})?)", re.IGNORECASE)
+# SBI UPI alerts carry no currency marker: "debited by 250.0 on date 24Dec26"
+BARE_AMOUNT_RE = re.compile(
+    r"\b(?:debited|credited)\s+(?:by|with|for)\s+(\d[\d,]*(?:\.\d{1,2})?)(?![\d/-])",
+    re.IGNORECASE,
+)
 ACCOUNT_RE = re.compile(r"(?:a/?c|acct|account|card)\D{0,20}(\d{4})\b", re.IGNORECASE)
 # Indian bank SMS / email closing balances (not credit-card "Avl Lmt")
 BALANCE_RE = re.compile(
@@ -80,17 +85,17 @@ MERCHANT_ON_DATE_ON_RE = re.compile(
 
 MERCHANT_AT_RE = re.compile(
     r"(?:at|towards|paid\s+to|trf\s+to|transfer\s+to)\s+"
-    r"([A-Za-z0-9][A-Za-z0-9&_.\-@ ]{1,40}?)(?=\s+(?:on\b|via\b|ref\b|upi\b|avl|bal|a/?c|xx|\*|INR|Rs\.?|₹|\.|$))",
+    r"([A-Za-z0-9][A-Za-z0-9&_.\-@ ]{1,40}?)(?=\s*\(|\s+(?:on\b|via\b|ref(?:\s?no)?\b|upi\b|avl|bal|a/?c|xx|\*|INR|Rs\.?|₹|\.|$))",
     re.IGNORECASE,
 )
 MERCHANT_TO_RE = re.compile(
     r"\bto\s+(?!a/?c\b|acct\b|account\b|your\b|the\b)"
-    r"([A-Za-z0-9][A-Za-z0-9&_.\-@ ]{1,40}?)(?=\s+(?:on\b|via\b|ref\b|upi\b|avl|bal|a/?c|xx|\*|INR|Rs\.?|₹|\.|$))",
+    r"([A-Za-z0-9][A-Za-z0-9&_.\-@ ]{1,40}?)(?=\s*\(|\s+(?:on\b|via\b|ref(?:\s?no)?\b|upi\b|avl|bal|a/?c|xx|\*|INR|Rs\.?|₹|\.|$))",
     re.IGNORECASE,
 )
 MERCHANT_FROM_RE = re.compile(
-    r"\bfrom\s+(?!a/?c\b|acct\b|account\b|your\b)"
-    r"([A-Za-z0-9][A-Za-z0-9&_.\-@ ]{1,40}?)(?=\s+(?:on\b|via\b|ref\b|upi\b|avl|bal|a/?c|xx|\*|INR|Rs\.?|₹|\.|$))",
+    r"\bfrom\s+(?:VPA\s+)?(?!a/?c\b|acct\b|account\b|your\b)"
+    r"([A-Za-z0-9][A-Za-z0-9&_.\-@ ]{1,40}?)(?=\s*\(|\s+(?:on\b|via\b|ref(?:\s?no)?\b|upi\b|avl|bal|a/?c|xx|\*|INR|Rs\.?|₹|\.|$))",
     re.IGNORECASE,
 )
 # "Digital Gold India Private Limited has received Rs 20.00 from your A/c ..."
@@ -103,6 +108,14 @@ DEBIT_RECEIVED_RE = re.compile(
     r"received\s+(?:rs\.?|inr|₹)\s*[\d,]+(?:\.\d{1,2})?\s+from\s+your\s+a/?c",
     re.IGNORECASE,
 )
+# ICICI UPI: "debited for Rs 240.50 on 24-Dec-26; SWIGGY credited."
+MERCHANT_CREDITED_RE = re.compile(
+    r";\s*([A-Za-z0-9][A-Za-z0-9&_.\-@ ]{1,40}?)\s+credited\b", re.IGNORECASE
+)
+# Axis UPI: "UPI/P2M/634512345678/SWIGGY"
+MERCHANT_UPI_PATH_RE = re.compile(r"\bUPI/P2[AM]/\d+/([^/\n]{2,40})", re.IGNORECASE)
+# HDFC mandates: "Info: ACH D- INDIAN CLEARING CORP"
+MERCHANT_INFO_RE = re.compile(r"\bInfo:\s*(?:ACH\s+D-\s*)?([A-Za-z][A-Za-z0-9& ]{2,40})", re.IGNORECASE)
 UPI_VPA_RE = re.compile(r"\b([\w.\-]+@[\w]+)\b")
 
 # NOTE: bare "sent" and "payment of" intentionally omitted — they collided with
@@ -239,6 +252,29 @@ SPAM_PATTERNS = [
     r"is\s+your\s+mobile\s+banking",
 ]
 
+# Nothing moved yet, or nothing moved at all: collect requests, upcoming autopay,
+# declined payments, refund promises. Storing these invents spend.
+_UNSETTLED_RE = re.compile(
+    r"\bhas\s+requested\b"
+    r"|\bon\s+approv(?:al|ing)\b"
+    r"|\bwill\s+be\s+(?:auto[\s-]?)?(?:debited|deducted|charged)\b"
+    r"|(?<!if )(?<!if the )(?<!if your )\b(?:txn|transaction|payment|transfer)\b[^\n]{0,80}?"
+    r"\b(?:failed|declined|unsuccessful|could\s+not\s+be|not\s+(?:been\s+)?(?:processed|completed|successful))\b"
+    r"|\brefund\b[^\n]{0,120}?\b(?:will\s+be\s+credited|(?:in|within)\s+\d+(?:\s*-\s*\d+)?\s+(?:business\s+|working\s+)?days)\b",
+    re.IGNORECASE,
+)
+_SETTLED_RE = re.compile(
+    r"\b(?:debited|spent|paid|withdrawn|sent|credited|received|deposited)\b", re.IGNORECASE
+)
+
+
+def is_unsettled_alert(text: str) -> bool:
+    """True when the alert is about money that has not moved."""
+    m = _UNSETTLED_RE.search(text or "")
+    # "Rs 499 debited ... next payment will be debited on 28 Jan" is still a real debit.
+    return bool(m and not _SETTLED_RE.search(text[: m.start()]))
+
+
 # Known demo / tutorial SMS from README & local tests (exact sample only)
 DEMO_PATTERNS = [
     r"a/c\s+xx1234\s+at\s+amazon\s+on\s+23-07-26",
@@ -338,7 +374,7 @@ def amount_taken_from_reference_id(amount: float, text: str) -> bool:
     # Real SMS/email amounts are currency-prefixed — keep those even if UTR ends with same digits.
     compact = (text or "").replace(",", "")
     if re.search(
-        rf"(?:Rs\.?|INR|₹)\s*{re.escape(token)}(?:\.\d{{1,2}})?\b",
+        rf"(?:Rs\.?|INR|₹|(?:debited|credited)\s+(?:by|with|for))\s*{re.escape(token)}(?:\.\d{{1,2}})?\b",
         compact,
         re.IGNORECASE,
     ):
@@ -391,7 +427,7 @@ def _is_spam_or_non_txn(text_lower: str) -> bool:
         return True
     if DEMO_RE.search(text_lower):
         return True
-    return False
+    return is_unsettled_alert(text_lower)
 
 
 def classify_credit_card_sms(text: str) -> Optional[CreditCardSmsKind]:
@@ -580,6 +616,13 @@ def _detect_type(text_lower: str) -> Optional[str]:
     # "<merchant> has received Rs X from your A/c" is money going OUT
     if DEBIT_RECEIVED_RE.search(text_lower):
         return "debit"
+    # HDFC / Kotak UPI: "Sent Rs.250.00 From HDFC Bank A/C *1234"
+    if re.search(r"\bsent\s+(?:rs\.?|inr|₹)\s*[\d,]+", text_lower):
+        return "debit"
+    # South Indian Bank: "UPI DEBIT:Rs.250.00 from A/c X1234"
+    channel = re.search(r"\b(?:upi|neft|imps|rtgs|atm)\s+(debit|credit)\s*:", text_lower)
+    if channel:
+        return channel.group(1)
     # "INR 250.00 sent" / "Rs.250 sent" — digits sit between currency and "sent"
     if re.search(
         r"(?:rs\.?|inr|₹)\s*[\d,]+(?:\.\d{1,2})?\s+sent\b",
@@ -644,7 +687,19 @@ def _parse_amount(body: str) -> Optional[float]:
         value = _to_float(match.group(1))
         if value is not None and value > 0:
             return value
+
+    bare = BARE_AMOUNT_RE.search(body)
+    if bare:
+        value = _to_float(bare.group(1))
+        if value is not None and value > 0:
+            return value
     return None
+
+
+_OWN_BANK_RE = re.compile(
+    r"(?:hdfc|icici|sbi|state\s+bank|axis|kotak|federal|south\s+indian)(?:\s+bank)?(?:\s+(?:a/?c|ac|card|xx?\w*|of\s+india).*)?$",
+    re.IGNORECASE,
+)
 
 
 def _clean_merchant(name: Optional[str]) -> Optional[str]:
@@ -655,6 +710,9 @@ def _clean_merchant(name: Optional[str]) -> Optional[str]:
         return None
     if cleaned.lower().startswith(("a/c", "acct", "account", "xx")):
         return None
+    # Helpline numbers and the customer's own bank are not merchants
+    if not re.search(r"[A-Za-z]", cleaned) or _OWN_BANK_RE.match(cleaned):
+        return None
     return cleaned[:60]
 
 
@@ -662,6 +720,18 @@ def _extract_merchant(body: str, txn_type: str) -> Optional[str]:
     subject = MERCHANT_SUBJECT_RE.search(body)
     if txn_type == "debit" and subject:
         cleaned = _clean_merchant(subject.group(1))
+        if cleaned:
+            return cleaned
+
+    if txn_type == "debit":
+        for pattern in (MERCHANT_CREDITED_RE, MERCHANT_INFO_RE):
+            hit = pattern.search(body)
+            cleaned = _clean_merchant(hit.group(1)) if hit else None
+            if cleaned:
+                return cleaned
+    upi_path = MERCHANT_UPI_PATH_RE.search(body)
+    if upi_path:
+        cleaned = _clean_merchant(upi_path.group(1))
         if cleaned:
             return cleaned
 
@@ -912,7 +982,8 @@ def parse_sms(sender: str, body: str, *, use_llm: bool = True) -> Optional[Trans
     txn = _parse_sms_regex(sender, text)
     if txn is not None:
         return txn
-    if use_llm and re.search(r"\d", text):
+    # Phones forward more than bank alerts, so personal texts must never reach the AI provider.
+    if use_llm and re.search(r"\d", text) and _detect_bank(sender, text) in ALLOWED_BANKS:
         return _parse_sms_llm(sender, text)
     return None
 
