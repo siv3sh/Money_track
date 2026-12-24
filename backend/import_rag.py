@@ -117,13 +117,17 @@ class ImportRAG:
         rag_examples: Collection | None = None,
         txn_limit: int = 1500,
         example_limit: int = 800,
+        user_id: Any,
     ) -> int:
+        """Load one customer's own history. Never mixes customers."""
         self.clear()
         self.seed_templates()
         n = 0
 
         if category_memory is not None:
-            for row in category_memory.find({}, {"merchant_key": 1, "category": 1}).limit(2000):
+            for row in category_memory.find(
+                {"user_id": user_id}, {"merchant_key": 1, "category": 1}
+            ).limit(2000):
                 key = str(row.get("merchant_key") or "").strip()
                 cat = str(row.get("category") or "").strip()
                 if not key or not cat:
@@ -138,7 +142,7 @@ class ImportRAG:
         if transactions is not None:
             cursor = (
                 transactions.find(
-                    {"category": {"$exists": True, "$nin": [None, "", "Other"]}},
+                    {"user_id": user_id, "category": {"$exists": True, "$nin": [None, "", "Other"]}},
                     {"merchant": 1, "raw_text": 1, "category": 1, "bank": 1, "type": 1},
                 )
                 .sort("received_at", -1)
@@ -166,7 +170,7 @@ class ImportRAG:
                 n += 1
 
         if rag_examples is not None:
-            for row in rag_examples.find({}).sort("created_at", -1).limit(example_limit):
+            for row in rag_examples.find({"user_id": user_id}).sort("created_at", -1).limit(example_limit):
                 text = str(row.get("text") or "").strip()
                 if not text:
                     continue
@@ -262,6 +266,7 @@ def remember_import_examples(
     *,
     bank: str | None = None,
     limit: int = 40,
+    user_id: Any,
 ) -> int:
     """Persist high-signal categorized rows for future RAG retrieval."""
     written = 0
@@ -278,6 +283,7 @@ def remember_import_examples(
         try:
             rag_examples.insert_one(
                 {
+                    "user_id": user_id,
                     "kind": "example",
                     "text": text[:500],
                     "bank": bank or doc.get("bank"),

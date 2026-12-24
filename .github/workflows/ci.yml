@@ -16,6 +16,13 @@ jobs:
         working-directory: backend
     env:
       ENV: test
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 5s --health-timeout 5s --health-retries 10
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -25,6 +32,15 @@ jobs:
           cache-dependency-path: backend/requirements*.txt
       - run: pip install -r requirements-dev.txt
       - run: python -m pytest -q
+      # Production runs on Postgres, which refuses queries the in-memory database accepts
+      - name: Tests on Postgres
+        env:
+          TEST_DATABASE_URL: postgresql://postgres@localhost:5432/postgres
+        run: |
+          psql "$TEST_DATABASE_URL" -v ON_ERROR_STOP=1 \
+            -c "CREATE ROLE anon" -c "CREATE ROLE authenticated" -c "CREATE ROLE service_role" \
+            -f migrations/002_public_docs.sql -f migrations/003_docs_list_index.sql
+          python -m pytest -q
 
   frontend:
     runs-on: ubuntu-latest

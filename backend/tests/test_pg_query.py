@@ -188,3 +188,12 @@ class RestLiteralTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_sql_compares_booleans_and_dates_as_text():
+    # doc->>'cc_payoff' is text: a Python bool made Postgres refuse the whole query
+    from pg_store import _sql_predicates
+
+    when = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    _sql, params = _sql_predicates(compile_query({"cc_payoff": True, "received_at": when}))
+    assert params == ["true", "2026-12-01T00:00:00.000Z"]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
 from tests.conftest import auth, register
@@ -38,6 +39,14 @@ def test_the_same_message_twice_is_one_payment(client):
     card = "INR 99.00 spent using ICICI Bank Card XX4001 on 24-Dec-26 on CAFE. Avl Limit: INR 1,000.00."
     assert _sms(client, link, card)["stored"] is True
     assert _sms(client, link, card)["stored"] is False
+
+
+def test_two_automations_firing_together_store_one_payment(client):
+    token = register(client, "together@example.com")
+    link = _link(client, token)
+    with ThreadPoolExecutor(6) as pool:
+        results = list(pool.map(lambda _: _sms(client, link, _tea("634500000099")), range(6)))
+    assert sum(r["stored"] for r in results) == 1
 
 
 def test_sms_and_bank_email_for_one_payment_are_one_row(client):

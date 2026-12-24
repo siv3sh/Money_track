@@ -48,6 +48,7 @@ USER_OWNED_COLLECTIONS = (
     "webhook_events",
     "linked_accounts",
     "category_memory",
+    "merchant_knowledge",
     "portfolio",
     "networth_snapshots",
     "liabilities",

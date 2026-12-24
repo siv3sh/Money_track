@@ -28,8 +28,17 @@ def app_main():
         SEED_USER_EMAIL=OWNER_EMAIL,
         SEED_USER_PASSWORD=OWNER_PASSWORD,
     )
+    # Production runs on Postgres. To test there too, load migrations/002 and 003 into an
+    # empty throwaway database and set TEST_DATABASE_URL.
+    test_db = os.getenv("TEST_DATABASE_URL", "")
     for var in ("DATABASE_URL", "SUPABASE_URL", "SUPABASE_SECRET_KEY", "STRIPE_SECRET_KEY"):
         os.environ.pop(var, None)
+    if test_db:
+        import psycopg
+
+        with psycopg.connect(test_db, autocommit=True) as conn:
+            conn.execute("DELETE FROM public.docs")
+        os.environ["DATABASE_URL"] = test_db
     real_client = pymongo.MongoClient
     pymongo.MongoClient = mongomock.MongoClient
     try:

@@ -163,27 +163,33 @@ def _order_sql(sort: list[tuple[str, int]] | None) -> str | None:
     return ", ".join(bits)
 
 
+def _sql_text(value: Any) -> str:
+    """doc->>'field' is always text, so compare with the text Postgres would show."""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, datetime):
+        return fmt_dt(value)
+    return str(value)
+
+
 def _pred_sql(pred: Any) -> tuple[str, list[Any]]:
     col = _sql_field(pred.field)
     op = pred.op
     if op == "eq":
         if pred.value is None:
             return f" AND {col} IS NULL", []
-        return f" AND {col} = %s", [str(pred.value) if not isinstance(pred.value, (datetime, bool)) else pred.value]
+        return f" AND {col} = %s", [_sql_text(pred.value)]
     if op == "neq":
         if pred.value is None:
             return f" AND {col} IS NOT NULL", []
-        return f" AND ({col} IS NULL OR {col} <> %s)", [_rest_literal(pred.value).strip('"')]
+        return f" AND ({col} IS NULL OR {col} <> %s)", [_sql_text(pred.value)]
     if op == "in":
-        values = [str(v) for v in pred.value]
+        values = [_sql_text(v) for v in pred.value]
         return f" AND {col} = ANY(%s)", [values]
     if op == "ilike":
         return f" AND {col} ILIKE %s ESCAPE '\\'", [_ilike_sql(pred.value)]
     mapped = {"gt": ">", "gte": ">=", "lt": "<", "lte": "<="}[op]
-    raw = pred.value
-    if isinstance(raw, datetime):
-        raw = fmt_dt(raw)
-    return f" AND {col} {mapped} %s", [str(raw)]
+    return f" AND {col} {mapped} %s", [_sql_text(pred.value)]
 
 
 def _sql_predicates(compiled: Any) -> tuple[str, list[Any]]:

@@ -219,6 +219,14 @@ def create_portal_session(*, user: dict[str, Any], return_url: str) -> dict[str,
     return {"url": session["url"]}
 
 
+def cancel_subscription(user: dict[str, Any]) -> None:
+    """Stop billing now. Raises if Stripe did not confirm, so the caller can keep the account."""
+    sub_id = (user.get("stripe_subscription_id") or "").strip()
+    if not sub_id or user.get("subscription_status") == "canceled":
+        return
+    get_stripe_client().v1.subscriptions.cancel(sub_id)
+
+
 def construct_webhook_event(payload: bytes, sig_header: str) -> dict[str, Any]:
     if not STRIPE_WEBHOOK_SECRET:
         raise RuntimeError("STRIPE_WEBHOOK_SECRET is not configured")

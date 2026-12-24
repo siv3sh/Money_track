@@ -79,6 +79,7 @@ class ImportGraphState(TypedDict, total=False):
     vector_backend: str
     error: Optional[str]
     _merchant_memory: dict[str, str]
+    _user_id: Any
     _exact_fps: list[str]
     _soft_fps: list[str]
 
@@ -529,7 +530,9 @@ def categorization_agent(state: ImportGraphState) -> ImportGraphState:
 
         # RAG few-shot
         narration = f"{item.get('merchant') or ''} {item.get('raw_text') or ''}".strip()
-        neighbors = store.match_merchant_knowledge(narration, k=5)
+        neighbors = store.match_merchant_knowledge(
+            narration, k=5, user_id=state.get("_user_id")
+        )
         if neighbors and float(neighbors[0].get("similarity") or 0) >= 0.55:
             item["category"] = neighbors[0]["category"]
             item["category_source"] = "rag:merchant_knowledge"
@@ -784,6 +787,7 @@ def run_import_pipeline(
     soft_fps: Iterable[str] | None = None,
     column_mapping: dict[str, Any] | None = None,
     mongo_db: Any | None = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
     """Run the LangGraph import pipeline and return a serializable result."""
     store = get_vector_store(mongo_db)
@@ -801,6 +805,7 @@ def run_import_pipeline(
         "needs_mapping_ui": False,
         "mapping_confidence": 0.0,
         "_merchant_memory": merchant_memory or {},
+        "_user_id": user_id,
         "_exact_fps": list(exact_fps or []),
         "_soft_fps": list(soft_fps or []),
     }
@@ -890,6 +895,7 @@ def feedback_merchant_correction(
     category: str,
     merchant_key: str | None = None,
     classification: str | None = None,
+    user_id: Any = None,
 ) -> dict[str, Any]:
     return store.upsert_merchant_knowledge(
         description=description,
@@ -898,4 +904,5 @@ def feedback_merchant_correction(
         merchant_key=merchant_key,
         confidence=1.0,
         source="user_correction",
+        user_id=user_id,
     )

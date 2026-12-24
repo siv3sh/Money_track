@@ -146,9 +146,11 @@ class VectorStore:
         merchant_key: str | None = None,
         confidence: float | None = None,
         source: str = "correction",
+        user_id: Any = None,
     ) -> dict[str, Any]:
+        """Learned from one customer's own alerts, so stored and used for that customer only."""
         col = self._col("merchant_knowledge")
-        if col is None:
+        if col is None or user_id is None:
             return {"id": None, "backend": "mongo"}
 
         emb = embed_text(description)
@@ -161,10 +163,13 @@ class VectorStore:
             "merchant_key": (merchant_key or "").lower() or None,
             "confidence": confidence,
             "source": source,
+            "user_id": user_id,
             "updated_at": now,
         }
         if merchant_key:
-            existing = col.find_one({"merchant_key": merchant_key.lower()})
+            existing = col.find_one(
+                {"user_id": user_id, "merchant_key": merchant_key.lower()}
+            )
             if existing:
                 col.update_one({"_id": existing["_id"]}, {"$set": payload})
                 return {
@@ -181,14 +186,15 @@ class VectorStore:
         *,
         k: int = 5,
         threshold: float | None = None,
+        user_id: Any = None,
     ) -> list[dict[str, Any]]:
         col = self._col("merchant_knowledge")
-        if col is None:
+        if col is None or user_id is None:
             return []
         thr = MERCHANT_MATCH_THRESHOLD if threshold is None else threshold
         emb = embed_text(description)
         scored: list[tuple[float, dict[str, Any]]] = []
-        for doc in col.find({}).limit(2000):
+        for doc in col.find({"user_id": user_id}).limit(2000):
             sim = cosine(emb, doc.get("description_embedding") or [])
             if sim < thr:
                 continue
@@ -226,6 +232,7 @@ class VectorStore:
                     merchant_key=key,
                     confidence=0.95,
                     source="category_memory_seed",
+                    user_id=row.get("user_id"),
                 )
                 n += 1
         except Exception as exc:  # noqa: BLE001

@@ -4,6 +4,7 @@ import io
 import json
 import re
 import secrets
+import threading
 import time
 from collections import Counter
 from datetime import datetime, timedelta, timezone
@@ -56,7 +57,7 @@ from rag.vector_store import get_vector_store
 from categorizer import CATEGORIES, apply_category
 from cc_payment_pairing import apply_cc_payoff_tags, scan_and_tag_payoffs
 from analytics import build_analytics
-from ist import IST
+from ist import IST, ist_day
 from merchant_label import clean_merchant_label
 from indmoney_import import (
     TARGET_FIELDS,
@@ -108,6 +109,7 @@ from auth_users import (
 )
 from billing import (
     billing_configured,
+    cancel_subscription,
     construct_webhook_event,
     create_checkout_session,
     create_portal_session,
@@ -547,24 +549,19 @@ except Exception as exc:  # noqa: BLE001
     print(f"Warning: MerchantKnowledge seed skipped: {exc}")
 
 
-_import_rag_cache: ImportRAG | None = None
-
-
-def _get_import_rag(*, force_reload: bool = False) -> ImportRAG:
-    global _import_rag_cache
-    if _import_rag_cache is not None and not force_reload and len(_import_rag_cache) > 0:
-        return _import_rag_cache
+def _get_import_rag(user_id: ObjectId) -> ImportRAG:
+    """Category suggestions learned from this customer's own ledger."""
     rag = ImportRAG()
     try:
         rag.load_from_mongo(
             category_memory=category_memory,
             transactions=transactions,
             rag_examples=import_rag_examples,
+            user_id=user_id,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: import RAG load failed: {exc}")
         rag.seed_templates()
-    _import_rag_cache = rag
     return rag
 
 
@@ -613,6 +610,7 @@ def _run_statement_langgraph(
         exact_fps=exact,
         soft_fps=soft,
         mongo_db=db,
+        user_id=user_id,
     )
     # Auto-commit high-confidence rows through existing import path
     commit_docs = []
@@ -659,7 +657,6 @@ def _run_statement_langgraph(
                 header_signature=str(pipeline["header_signature"]),
                 column_mapping=dict(pipeline.get("column_mapping") or {}),
                 bank=(pipeline.get("profile") or {}).get("bank"),
-                filename_hint=filename,
             )
         except Exception as exc:  # noqa: BLE001
             print(f"Warning: DocumentFormat feedback failed: {exc}")
@@ -835,7 +832,7 @@ def _import_statement_docs(
 
     # Rows arrive already matched against the ledger by validation_dedup_agent.
     memory = _load_merchant_memory(user_id=user_id)
-    rag = _get_import_rag()
+    rag = _get_import_rag(user_id)
     # Loaded once: per-row lookups made a 300-line statement cost 900 database calls.
     cards = list_credit_cards(credit_cards_col, user_id=user_id)
     salary_needles = _load_salary_needles(user_id=user_id)
@@ -904,13 +901,12 @@ def _import_statement_docs(
         except Exception as exc:  # noqa: BLE001
             print(f"Warning: could not log import event: {exc}")
         try:
-            written = remember_import_examples(
+            remember_import_examples(
                 import_rag_examples,
                 to_insert,
                 bank=(profile or {}).get("bank") if profile else None,
+                user_id=user_id,
             )
-            if written:
-                _get_import_rag(force_reload=True)
         except Exception as exc:  # noqa: BLE001
             print(f"Warning: could not index import RAG examples: {exc}")
 
@@ -1338,9 +1334,7 @@ def auth_delete_me(payload: DeleteAccountPayload, request: Request):
         raise HTTPException(status_code=401, detail="Please log in")
     if not verify_password(str(user.get("password_hash") or ""), payload.password):
         raise HTTPException(status_code=401, detail="Wrong password")
-    oid = user["_id"]
-    deleted = purge_user_owned_data(db, oid)
-    users_col.delete_one({"_id": oid})
+    deleted = _delete_account(user)
     return {"ok": True, "deleted": deleted}
 
 
@@ -1460,8 +1454,7 @@ def admin_delete_user(user_id: str, request: Request):
     target = users_col.find_one({"_id": oid})
     if not target:
         raise HTTPException(status_code=404, detail="User not found")
-    deleted = purge_user_owned_data(db, oid)
-    users_col.delete_one({"_id": oid})
+    deleted = _delete_account(target)
     return {"ok": True, "email": target.get("email"), "deleted": deleted}
 
 
@@ -1588,6 +1581,21 @@ def delete_linked_account(account_id: str, request: Request):
         {"$set": {"active": False}},
     )
     return {"ok": True}
+
+
+def _delete_account(user: dict[str, Any]) -> dict[str, int]:
+    """Stop billing first: once the account is gone, nothing could cancel the charge."""
+    try:
+        cancel_subscription(user)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Warning: subscription cancel failed: {exc.__class__.__name__}")
+        raise HTTPException(
+            status_code=502,
+            detail="Could not cancel the subscription, so nothing was deleted. Try again in a few minutes.",
+        ) from exc
+    deleted = purge_user_owned_data(db, user["_id"])
+    users_col.delete_one({"_id": user["_id"]})
+    return deleted
 
 
 def _log_webhook_event(
@@ -1835,6 +1843,12 @@ def _ingest_sms(*, sender: str, body: str, timestamp: Any, linked: dict[str, Any
     return {**out, "credit_card": card_snapshot}
 
 
+# A phone with two automations sends the same alert twice at the same instant. Check and
+# insert must be one step per customer. Enough for one server; add a database constraint
+# before running more than one.
+_SAVE_LOCKS = [threading.Lock() for _ in range(64)]
+
+
 def _save_alert(doc: dict[str, Any], linked: dict[str, Any], *, channel: str) -> dict:
     """Categorise, dedupe and store one parsed bank alert for the phone's owner."""
     uid = linked.get("user_id")
@@ -1856,7 +1870,10 @@ def _save_alert(doc: dict[str, Any], linked: dict[str, Any], *, channel: str) ->
     summary = {k: doc.get(k) for k in ("type", "amount", "merchant", "bank", "card_type", "category", "mcc")}
     event = {"channel": channel, "sender": doc.get("sender"), "amount": doc["amount"], "type": doc["type"]}
 
-    dup = _find_duplicate_transaction(doc)
+    with _SAVE_LOCKS[hash(uid) % len(_SAVE_LOCKS)]:
+        dup = _find_duplicate_transaction(doc)
+        if not dup:
+            result = transactions.insert_one(doc)
     if dup:
         _log_webhook_event(
             {**event, "stored": False, "reason": "duplicate", "existing_id": str(dup["_id"])},
@@ -1870,7 +1887,6 @@ def _save_alert(doc: dict[str, Any], linked: dict[str, Any], *, channel: str) ->
             "transaction": summary,
         }
 
-    result = transactions.insert_one(doc)
     _log_webhook_event(
         {**event, "stored": True, "id": str(result.inserted_id), "category": doc.get("category")},
         linked,
@@ -2385,6 +2401,7 @@ def update_transaction_category(request: Request, txn_id: str, payload: Category
                 description=f"{merchant} {doc.get('raw_text') or ''}",
                 category=payload.category,
                 merchant_key=cleaned or merchant.lower(),
+                user_id=uid,
             )
         except Exception as exc:  # noqa: BLE001
             print(f"Warning: MerchantKnowledge feedback failed: {exc}")
@@ -2686,7 +2703,6 @@ async def indmoney_validate(
             header_signature=sig,
             column_mapping=mapping if isinstance(mapping, dict) else {},
             sheet_purpose="holdings",
-            filename_hint=file.filename,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: INDmoney DocumentFormat feedback failed: {exc}")
@@ -2734,7 +2750,6 @@ async def indmoney_commit(
             header_signature=sig,
             column_mapping=mapping,
             sheet_purpose="holdings",
-            filename_hint=file.filename,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: INDmoney DocumentFormat feedback failed: {exc}")
@@ -2915,12 +2930,12 @@ def export_data(
 
     buf = io.StringIO()
     writer = csv.writer(buf)
-    writer.writerow(["section", "field1", "field2", "field3", "field4", "field5", "field6"])
+    writer.writerow(["section", "date", "type", "amount", "merchant", "category", "bank"])
     for t in txns:
         writer.writerow(
             [
                 "transaction",
-                t.get("received_at"),
+                ist_day(_parse_optional_date(t.get("received_at"))),
                 t.get("type"),
                 t.get("amount"),
                 t.get("merchant"),
@@ -3164,6 +3179,7 @@ def learn_questions_answer(request: Request, payload: LearnAnswerPayload):
                 description=str(fact.get("key") or ""),
                 category=str(fact.get("value") or payload.choice_id or ""),
                 merchant_key=str(fact.get("key") or "").lower(),
+                user_id=uid,
             )
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: learn→MerchantKnowledge feedback failed: {exc}")
