@@ -14,7 +14,7 @@ from parser import (
     extract_credit_card_due_date,
     extract_credit_card_last4,
     extract_credit_card_statement_total,
-    _detect_bank,
+    detect_bank,
     _parse_amount,
 )
 
@@ -61,7 +61,7 @@ def upsert_credit_card_from_sms(
     if not last4:
         return None
 
-    bank = _detect_bank(sender, body)
+    bank = detect_bank(sender, body)
     if bank not in ALLOWED_BANKS:
         # ICICI CC SMS sometimes omit bank in sender parse — default ICICI when CC context
         if "icici" in (body or "").lower():

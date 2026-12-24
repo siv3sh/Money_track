@@ -14,6 +14,7 @@ from bson import ObjectId
 from bson.errors import InvalidId
 from dotenv import load_dotenv
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, UploadFile, status
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 from pydantic import BaseModel, Field, field_validator
@@ -24,6 +25,8 @@ load_dotenv()
 
 from parser import (
     ALLOWED_BANKS,
+    detect_bank,
+    looks_like_payment_alert,
     coerce_amount,
     is_bank_ref_narration,
     is_credit_card_non_purchase_sms,
@@ -87,6 +90,7 @@ from auth_users import (
     create_password_reset_token,
     ensure_auth_indexes,
     ensure_default_linked_account,
+    find_linked_by_inbound,
     find_linked_by_token,
     get_current_user,
     get_primary_user,
@@ -320,6 +324,13 @@ async def require_login_middleware(request: Request, call_next):
         return await call_next(request)
     if _is_public_path(path):
         return await call_next(request)
+    # Database lookups must not run on the event loop: one slow query would stall everyone.
+    denied = await run_in_threadpool(_check_login, request, path)
+    return denied if denied is not None else await call_next(request)
+
+
+def _check_login(request: Request, path: str) -> JSONResponse | None:
+    """Attach the signed-in user to the request, or return the refusal to send."""
     auth = request.headers.get("authorization") or ""
     if not auth.lower().startswith("bearer "):
         return JSONResponse({"detail": "Please log in"}, status_code=401)
@@ -358,7 +369,7 @@ async def require_login_middleware(request: Request, call_next):
         return JSONResponse({"detail": exc.detail}, status_code=exc.status_code)
     except Exception:
         return JSONResponse({"detail": "Please log in"}, status_code=401)
-    return await call_next(request)
+    return None
 
 
 # Body caps checked from Content-Length before anything reads the body.
@@ -734,20 +745,6 @@ def require_api_key(x_api_key: Optional[str] = Header(default=None, alias="X-API
             status_code=status.HTTP_401_UNAUTHORIZED,
             detail="Invalid or missing X-API-Key",
         )
-
-
-class SmsPayload(BaseModel):
-    sender: str = Field(..., min_length=1, max_length=64)
-    body: str = Field(..., min_length=1, max_length=2000)
-    timestamp: int | None = None  # epoch millis from the phone, optional
-
-    @field_validator("sender", "body")
-    @classmethod
-    def strip_nonempty(cls, value: str) -> str:
-        cleaned = value.strip()
-        if not cleaned:
-            raise ValueError("must not be blank")
-        return cleaned
 
 
 _REPEAT_WINDOW = timedelta(minutes=10)
@@ -1259,7 +1256,7 @@ async def stripe_webhook(request: Request):
     except Exception as exc:  # noqa: BLE001
         raise HTTPException(status_code=400, detail=f"Webhook error: {exc}") from exc
     try:
-        handle_stripe_webhook_event(users_col, event)
+        await run_in_threadpool(handle_stripe_webhook_event, users_col, event)
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: stripe webhook handler failed: {exc}")
         raise HTTPException(status_code=500, detail="Webhook handler failed") from exc
@@ -1593,16 +1590,65 @@ def delete_linked_account(account_id: str, request: Request):
     return {"ok": True}
 
 
-def _log_webhook_event(event: dict[str, Any]) -> None:
+def _log_webhook_event(
+    event: dict[str, Any],
+    linked: dict[str, Any] | None = None,
+    *,
+    result: str | None = None,
+) -> None:
+    """Record a delivery for support, and show its outcome on the phone's card in Accounts.
+
+    Phones forward one-time passwords and personal texts too, so nothing a person wrote
+    is kept: no message text, and no sender unless it is a bank or the alert was saved.
+    """
+    row = {k: v for k, v in event.items() if k not in {"body", "raw_preview", "error"}}
+    if not row.get("stored"):
+        for key in ("from", "subject", "to"):
+            row.pop(key, None)
+        if not detect_bank(str(row.get("sender") or "")):
+            row.pop("sender", None)
+    now = datetime.now(timezone.utc)
     try:
-        webhook_events.insert_one(
-            {
-                **event,
-                "received_at": datetime.now(timezone.utc),
-            }
-        )
+        if linked:
+            row["user_id"] = linked.get("user_id")
+            row["linked_account_id"] = linked.get("_id")
+            if result:
+                linked_accounts_col.update_one(
+                    {"_id": linked["_id"]},
+                    {"$set": {"last_contact_at": now, "last_result": result}},
+                )
+        webhook_events.insert_one({**row, "received_at": now})
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: could not log webhook event: {exc}")
+
+
+def _message_time(raw: Any) -> datetime:
+    """Phone timestamp (epoch seconds or millis) when believable, else now."""
+    now = datetime.now(timezone.utc)
+    try:
+        value = float(str(raw))
+        sent = datetime.fromtimestamp(value if value < 1e11 else value / 1000, tz=timezone.utc)
+    except (TypeError, ValueError, OverflowError, OSError):
+        return now
+    return sent if now - timedelta(days=400) <= sent <= now + timedelta(days=1) else now
+
+
+def _loads_phone_json(text: str) -> dict[str, Any]:
+    """JSON built by a phone automation app, which pastes the SMS in without escaping it.
+
+    Line breaks and quotes inside the message make it invalid JSON. Both are common in
+    bank alerts, and rejecting them silently lost transactions.
+    """
+    try:
+        parsed = json.loads(text, strict=False)
+        return parsed if isinstance(parsed, dict) else {}
+    except ValueError:
+        pass
+    body = re.search(r'"body"\s*:\s*"(.*)"\s*\}\s*$', text, re.DOTALL)
+    sender = re.search(r'"sender"\s*:\s*"([^"]*)"', text)
+    if not body:
+        return {}
+    return {"sender": sender.group(1) if sender else "", "body": body.group(1)}
 
 
 async def _extract_sms_fields(request: Request) -> dict[str, Any]:
@@ -1613,17 +1659,7 @@ async def _extract_sms_fields(request: Request) -> dict[str, Any]:
 
     data: dict[str, Any] = {}
     if "application/json" in content_type or (text.startswith("{") and text.endswith("}")):
-        try:
-            parsed = await request.json()
-            if isinstance(parsed, dict):
-                data = parsed
-        except Exception:
-            try:
-                parsed = json.loads(text)
-                if isinstance(parsed, dict):
-                    data = parsed
-            except Exception:
-                data = {}
+        data = _loads_phone_json(text)
     elif (
         "application/x-www-form-urlencoded" in content_type
         or "multipart/form-data" in content_type
@@ -1669,7 +1705,6 @@ async def _extract_sms_fields(request: Request) -> dict[str, Any]:
         "sender": str(sender or "").strip(),
         "body": body_text,
         "timestamp": timestamp,
-        "raw_preview": text[:240],
         "content_type": content_type or "unknown",
     }
 
@@ -1687,9 +1722,17 @@ def sms_webhook_get_hint():
         ),
         "android": (
             "MacroDroid or Tasker → HTTP Request POST to your private webhook link "
-            "from Tally → Accounts. JSON: sender + full SMS text."
+            "from Tally → Accounts. Copy the body text from there too."
         ),
     }
+
+
+# An automation app that never filled in its own variable sends the variable's name.
+_PLACEHOLDER_RE = re.compile(
+    r"(?:shortcut input\.?|text|message contents|message|[\[{]\w*(?:sms|message|body|text)\w*[\]}])",
+    re.IGNORECASE,
+)
+_TEST_RE = re.compile(r"\btally\s*test\b", re.IGNORECASE)
 
 
 async def _ingest_sms_request(
@@ -1698,233 +1741,140 @@ async def _ingest_sms_request(
     linked_account: dict | None = None,
 ) -> dict:
     fields = await _extract_sms_fields(request)
-    sender = fields["sender"]
-    body = fields["body"]
-    timestamp = fields["timestamp"]
+    # Shortcuts users often put the sender in the URL or a header
+    sender = (
+        fields["sender"]
+        or (request.query_params.get("sender") or "").strip()
+        or (request.headers.get("sender") or "").strip()
+        or (request.headers.get("x-sender") or "").strip()
+    )
+    body = (
+        fields["body"]
+        or (request.headers.get("body") or request.headers.get("x-body") or "").strip()
+    )
+    return await run_in_threadpool(
+        _ingest_sms,
+        sender=(sender or "SHORTCUT")[:64],
+        body=body[:2000],
+        timestamp=fields["timestamp"],
+        linked=linked_account or {},
+    )
 
-    # Allow sender via query string or header (iOS Shortcuts often puts it there)
-    if not sender:
-        sender = (
-            (request.query_params.get("sender") or "").strip()
-            or (request.headers.get("sender") or "").strip()
-            or (request.headers.get("x-sender") or "").strip()
-        )
-    # Body in a header is fragile (newlines), but accept as last resort
+
+def _ingest_sms(*, sender: str, body: str, timestamp: Any, linked: dict[str, Any]) -> dict:
     if not body:
-        body = (request.headers.get("body") or request.headers.get("x-body") or "").strip()
-    if not sender and body:
-        sender = "SHORTCUT"
-
-    if not sender or not body:
-        _log_webhook_event(
-            {
-                "stored": False,
-                "reason": "missing_sender_or_body",
-                "content_type": fields["content_type"],
-                "raw_preview": fields["raw_preview"],
-                "sender": sender,
-                "body": body,
-            }
-        )
+        _log_webhook_event({"stored": False, "reason": "missing_body"}, linked, result="empty")
         return {
             "stored": False,
-            "reason": "missing sender or body",
+            "reason": "missing body",
             "hint": (
-                "Your POST reached the server, but the body was empty. "
-                "Do NOT use Request Body = File. Use Form instead: "
-                "add one field named body = Shortcut Input (blue chip). "
-                "Put sender in the URL: .../sms-webhook?sender=VM-HDFCBK. "
-                "Pressing Play in the editor sends empty input — test with a real bank SMS."
+                "Your phone reached Tally, but the message was empty. "
+                "iPhone: Request Body = JSON, field body = the Message chip. "
+                "Pressing Play in the editor sends an empty message, so test with a real text."
             ),
-            "received": {
-                "sender": sender,
-                "body": body,
-                "content_type": fields["content_type"],
-                "raw_preview": fields["raw_preview"],
-            },
         }
-
-    # Classic Shortcuts bug: literal placeholder text instead of Message Contents
-    if body.lower() in {"shortcut input", "shortcut input.", "text", "message contents"}:
-        _log_webhook_event(
-            {
-                "stored": False,
-                "reason": "placeholder_body",
-                "sender": sender,
-                "body": body,
-                "content_type": fields["content_type"],
-            }
-        )
+    if _PLACEHOLDER_RE.fullmatch(body):
+        _log_webhook_event({"stored": False, "reason": "placeholder_body"}, linked, result="placeholder")
         return {
             "stored": False,
             "reason": "body is placeholder text, not the real SMS",
             "hint": (
-                "Delete the body value and insert the Magic Variable "
-                "'Message Contents' from the Message automation trigger."
+                "iPhone: delete the body value and insert the Message chip from the automation. "
+                "Android: copy the body text again from Tally → Phones & email."
             ),
-            "received_body": body,
         }
+    if _TEST_RE.search(body):
+        _log_webhook_event({"stored": False, "reason": "test_message"}, linked, result="test")
+        return {"stored": False, "test": True, "reason": "Connected. Bank alerts will appear in Transactions."}
 
+    uid = linked.get("user_id")
+    received_at = _message_time(timestamp)
     try:
-        ts_int: int | None = None
-        if timestamp is not None and str(timestamp).strip():
-            ts_int = int(float(str(timestamp)))
-        payload = SmsPayload(sender=sender, body=body, timestamp=ts_int)
+        txn = parse_sms(sender, body)
     except Exception as exc:  # noqa: BLE001
-        _log_webhook_event(
-            {
-                "stored": False,
-                "reason": "invalid_payload",
-                "error": str(exc),
-                "sender": sender,
-                "body": body[:200],
-            }
-        )
-        raise HTTPException(status_code=422, detail=f"Invalid SMS payload: {exc}") from exc
+        print(f"Warning: SMS parse failed: {exc.__class__.__name__}")
+        txn = None
 
+    # Also runs for statement, payment and limit alerts, which are not spend
+    card_snapshot = None
     try:
-        txn = parse_sms(payload.sender, payload.body)
-    except Exception as exc:  # noqa: BLE001
-        _log_webhook_event(
-            {
-                "stored": False,
-                "reason": "parse_error",
-                "error": str(exc),
-                "sender": payload.sender,
-                "body": payload.body[:200],
-            }
+        card_snapshot = upsert_credit_card_from_sms(
+            credit_cards_col, sender=sender, body=body, received_at=received_at, user_id=uid
         )
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Failed to parse SMS: {_exc_detail(exc)}",
-        ) from exc
+        if card_snapshot:
+            sync_credit_cards_to_liabilities(credit_cards_col, liabilities_col, user_id=uid)
+    except Exception as exc:  # noqa: BLE001
+        print(f"Warning: credit card update skipped: {exc}")
 
     if txn is None:
-        card_snapshot = None
-        try:
-            card_snapshot = upsert_credit_card_from_sms(
-                credit_cards_col,
-                sender=payload.sender,
-                body=payload.body,
-                received_at=datetime.now(timezone.utc),
-                user_id=linked_account.get("user_id"),
-            )
-        except Exception as exc:  # noqa: BLE001
-            print(f"Warning: credit card upsert skipped: {exc}")
-        if card_snapshot:
-            try:
-                sync_credit_cards_to_liabilities(
-                    credit_cards_col,
-                    liabilities_col,
-                    user_id=linked_account.get("user_id"),
-                )
-            except Exception as exc:  # noqa: BLE001
-                print(f"Warning: credit card→liability sync skipped: {exc}")
+        # A bank alert with an amount that we could not read is our gap, not noise: say so.
+        unread = not card_snapshot and looks_like_payment_alert(sender, body)
         _log_webhook_event(
             {
                 "stored": False,
-                "reason": "not_a_transaction",
-                "sender": payload.sender,
-                "body": payload.body[:240],
+                "reason": "unread_bank_alert" if unread else "not_a_transaction",
+                "sender": sender,
                 "credit_card_updated": bool(card_snapshot),
-                "user_id": linked_account.get("user_id"),
-            }
+            },
+            linked,
+            result="unread" if unread else "ignored",
         )
         return {
             "stored": False,
-            "reason": "not a transaction SMS (spam, OTP, unparseable, or CC non-spend alert)",
-            "received": {"sender": payload.sender, "body": payload.body[:240]},
+            "reason": (
+                "bank alert not understood yet"
+                if unread
+                else "not a transaction SMS (OTP, promo, personal, or card notice)"
+            ),
             "credit_card": card_snapshot,
         }
 
-    received_at = (
-        datetime.fromtimestamp(payload.timestamp / 1000, tz=timezone.utc)
-        if payload.timestamp
-        else datetime.now(timezone.utc)
+    out = _save_alert(
+        {**txn, "sender": sender, "source": "sms", "received_at": received_at}, linked, channel="sms"
     )
-    doc = {
-        **txn,
-        "sender": payload.sender,
-        "source": "sms",
-        "received_at": received_at,
-    }
-    if linked_account:
-        doc["user_id"] = linked_account.get("user_id")
-        doc["linked_account_id"] = linked_account.get("_id")
-        try:
-            linked_accounts_col.update_one(
-                {"_id": linked_account["_id"]},
-                {"$set": {"last_seen_at": received_at}},
-            )
-        except Exception as exc:  # noqa: BLE001
-            print(f"Warning: linked account last_seen update skipped: {exc}")
-    _sms_uid = linked_account.get("user_id") if linked_account else doc.get("user_id")
+    return {**out, "credit_card": card_snapshot}
+
+
+def _save_alert(doc: dict[str, Any], linked: dict[str, Any], *, channel: str) -> dict:
+    """Categorise, dedupe and store one parsed bank alert for the phone's owner."""
+    uid = linked.get("user_id")
+    if uid is None:
+        raise HTTPException(status_code=503, detail="No account owns this link")
+    doc["user_id"] = uid
+    doc["linked_account_id"] = linked.get("_id")
+    linked_accounts_col.update_one(
+        {"_id": linked["_id"]},
+        {"$set": {"last_email_at" if channel == "email" else "last_seen_at": datetime.now(timezone.utc)}},
+    )
     apply_category(
         doc,
-        _load_merchant_memory(user_id=_sms_uid),
-        credit_card_accounts=list_credit_cards(credit_cards_col, user_id=_sms_uid),
-        salary_needles=_load_salary_needles(user_id=_sms_uid),
-        people_patterns=_load_people_patterns(user_id=_sms_uid),
+        _load_merchant_memory(user_id=uid),
+        credit_card_accounts=list_credit_cards(credit_cards_col, user_id=uid),
+        salary_needles=_load_salary_needles(user_id=uid),
+        people_patterns=_load_people_patterns(user_id=uid),
     )
+    summary = {k: doc.get(k) for k in ("type", "amount", "merchant", "bank", "card_type", "category", "mcc")}
+    event = {"channel": channel, "sender": doc.get("sender"), "amount": doc["amount"], "type": doc["type"]}
 
     dup = _find_duplicate_transaction(doc)
     if dup:
         _log_webhook_event(
-            {
-                "stored": False,
-                "reason": "duplicate",
-                "existing_id": str(dup["_id"]),
-                "sender": payload.sender,
-                "amount": txn.get("amount"),
-                "type": txn.get("type"),
-                "body": payload.body[:240],
-            }
+            {**event, "stored": False, "reason": "duplicate", "existing_id": str(dup["_id"])},
+            linked,
+            result="duplicate",
         )
         return {
             "stored": False,
             "reason": "duplicate — already tracked",
             "existing_id": str(dup["_id"]),
-            "transaction": {**txn, "category": doc.get("category")},
+            "transaction": summary,
         }
 
     result = transactions.insert_one(doc)
-
-    if not result.inserted_id:
-        raise HTTPException(status_code=500, detail="Failed to store transaction")
-
-    card_snapshot = None
-    try:
-        card_snapshot = upsert_credit_card_from_sms(
-            credit_cards_col,
-            sender=payload.sender,
-            body=payload.body,
-            received_at=received_at,
-            user_id=linked_account.get("user_id"),
-        )
-    except Exception as exc:  # noqa: BLE001
-        print(f"Warning: credit card upsert skipped: {exc}")
-    if card_snapshot:
-        try:
-            sync_credit_cards_to_liabilities(
-                credit_cards_col,
-                liabilities_col,
-                user_id=linked_account.get("user_id"),
-            )
-        except Exception as exc:  # noqa: BLE001
-            print(f"Warning: credit card→liability sync skipped: {exc}")
-
     _log_webhook_event(
-        {
-            "stored": True,
-            "id": str(result.inserted_id),
-            "sender": payload.sender,
-            "amount": txn.get("amount"),
-            "type": txn.get("type"),
-            "category": doc.get("category"),
-            "body": payload.body[:240],
-            "credit_card_updated": bool(card_snapshot),
-            "user_id": linked_account.get("user_id"),
-        }
+        {**event, "stored": True, "id": str(result.inserted_id), "category": doc.get("category")},
+        linked,
+        result="saved",
     )
 
     advisor_nudge = None
@@ -1938,20 +1888,35 @@ async def _ingest_sms_request(
             learned_facts=user_learned_facts,
             goals_col=planning_goals,
             transactions=transactions,
-            user_id=_sms_uid,
+            user_id=uid,
         )
     except Exception as exc:  # noqa: BLE001
         print(f"Warning: advisor live nudge skipped: {exc}")
-
     return {
         "stored": True,
         "id": str(result.inserted_id),
-        "transaction": {**txn, "category": doc.get("category"), "mcc": doc.get("mcc")},
-        "credit_card": card_snapshot,
+        "transaction": summary,
         "advisor_nudge": advisor_nudge,
     }
 
 
+async def _linked_for_token(request: Request, token: str, *, channel: str) -> dict[str, Any]:
+    """The phone or inbox a private link belongs to. Refuses unknown links and floods."""
+    enforce_rate_limit(request, bucket="ingest", limit=120, window_sec=60, key=token)
+    linked = await run_in_threadpool(find_linked_by_token, linked_accounts_col, token)
+    if not linked:
+        enforce_rate_limit(request, bucket="ingest_unknown", limit=30, window_sec=60)
+        await run_in_threadpool(
+            _log_webhook_event, {"stored": False, "reason": "unknown_link", "channel": channel}
+        )
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED,
+            detail=(
+                "This private link is unknown or turned off. "
+                "Open Tally → Phones & email and copy a fresh one."
+            ),
+        )
+    return linked
 
 
 @app.post("/sms-webhook")
@@ -1999,40 +1964,21 @@ async def receive_sms(request: Request):
 @app.post("/sms-webhook/{token}")
 async def receive_sms_with_token(token: str, request: Request):
     """Preferred: each phone/account has a private link (no shared API key)."""
-    linked = find_linked_by_token(linked_accounts_col, token)
-    if not linked:
-        _log_webhook_event(
-            {
-                "stored": False,
-                "reason": "bad_webhook_token",
-                "token_preview": (token[:6] + "…") if token else "",
-            }
-        )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=(
-                "This SMS link is unknown or turned off. "
-                "Open Tally → Accounts and copy a fresh link for this phone."
-            ),
-        )
+    linked = await _linked_for_token(request, token, channel="sms")
     return await _ingest_sms_request(request, linked_account=linked)
 
 
 @app.get("/sms-webhook/debug")
 def sms_webhook_debug(request: Request, limit: int = Query(default=20, ge=1, le=100)):
-    """Recent webhook attempts for the logged-in user (bodies truncated, no token secrets)."""
+    """Recent deliveries for the logged-in user: outcomes only, never message text."""
     uid = _require_user_id(request)
     rows = list(
         webhook_events.find({"user_id": uid}).sort("received_at", DESCENDING).limit(limit)
     )
     out = []
     for row in rows:
-        item = {k: v for k, v in row.items() if k not in {"_id", "body", "token_preview", "key_preview"}}
+        item = _jsonable({k: v for k, v in row.items() if k not in {"_id", "body", "raw_preview"}})
         item["id"] = str(row["_id"])
-        item["body_preview"] = (str(row.get("body") or ""))[:80]
-        received = item.get("received_at")
-        if isinstance(received, datetime):
-            item["received_at"] = received.isoformat()
         out.append(item)
     return {"count": len(out), "events": out}
 
@@ -2056,7 +2002,7 @@ async def _ingest_email_request(
     linked_account: dict | None = None,
     forced: dict[str, str] | None = None,
 ) -> dict:
-    from email_ingest import normalize_email_payload, parse_bank_email
+    from email_ingest import normalize_email_payload
 
     if forced:
         fields = {
@@ -2088,174 +2034,63 @@ async def _ingest_email_request(
                 else:
                     data = {"text": text}
         except Exception as exc:  # noqa: BLE001
-            _log_webhook_event(
-                {"stored": False, "reason": "email_body_read_error", "error": str(exc), "channel": "email"}
-            )
             raise HTTPException(status_code=400, detail=f"Could not read email body: {exc}") from exc
         fields = normalize_email_payload(data)
 
-    sender = fields["from"]
-    subject = fields["subject"]
-    text = fields["text"]
-    html = fields["html"]
-    if not text and not html and not subject:
-        _log_webhook_event(
-            {
-                "stored": False,
-                "reason": "missing_email_body",
-                "channel": "email",
-                "from": sender,
-                "subject": subject,
-            }
+    return await run_in_threadpool(_ingest_email, fields, linked_account or {})
+
+
+def _ingest_email(fields: dict[str, str], linked: dict[str, Any]) -> dict:
+    from email_ingest import gmail_forwarding_code, parse_bank_email
+
+    code = gmail_forwarding_code(fields)
+    if code:
+        # Gmail mails this code to the forwarding address, which only Tally can read.
+        linked_accounts_col.update_one(
+            {"_id": linked["_id"]}, {"$set": {"gmail_forward_code": code}}
         )
+        _log_webhook_event({"stored": False, "reason": "gmail_code", "channel": "email"}, linked)
+        return {"stored": False, "reason": "Gmail forwarding code received"}
+
+    if not any(fields.values()):
+        _log_webhook_event({"stored": False, "reason": "missing_body", "channel": "email"}, linked)
         return {
             "stored": False,
             "reason": "missing email body",
             "hint": "Send JSON with from, subject, and text (or html) of the bank alert.",
         }
-
     try:
-        txn = parse_bank_email(sender=sender, subject=subject, text=text, html=html)
-    except Exception as exc:  # noqa: BLE001
-        _log_webhook_event(
-            {
-                "stored": False,
-                "reason": "email_parse_error",
-                "channel": "email",
-                "error": str(exc),
-                "from": sender,
-                "subject": subject[:120],
-            }
+        txn = parse_bank_email(
+            sender=fields["from"], subject=fields["subject"], text=fields["text"], html=fields["html"]
         )
-        raise HTTPException(
-            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
-            detail=f"Failed to parse email: {_exc_detail(exc)}",
-        ) from exc
-
+    except Exception as exc:  # noqa: BLE001
+        print(f"Warning: email parse failed: {exc.__class__.__name__}")
+        txn = None
     if txn is None:
         _log_webhook_event(
-            {
-                "stored": False,
-                "reason": "not_a_transaction_email",
-                "channel": "email",
-                "from": sender,
-                "subject": subject[:120],
-            }
+            {"stored": False, "reason": "not_a_transaction", "channel": "email"}, linked
         )
         return {
             "stored": False,
             "reason": "not a bank transaction email (OTP, promo, or unparseable)",
-            "received": {"from": sender, "subject": subject[:120]},
         }
-
-    received_at = datetime.now(timezone.utc)
-    doc = {
-        **txn,
-        "sender": sender or "EMAIL",
-        "source": "email",
-        "email_subject": subject or None,
-        "received_at": received_at,
-    }
-    if linked_account:
-        doc["user_id"] = linked_account.get("user_id")
-        doc["linked_account_id"] = linked_account.get("_id")
-        try:
-            linked_accounts_col.update_one(
-                {"_id": linked_account["_id"]},
-                {"$set": {"last_seen_at": received_at}},
-            )
-        except Exception as exc:  # noqa: BLE001
-            print(f"Warning: linked account last_seen update skipped: {exc}")
-
-    _sms_uid = linked_account.get("user_id") if linked_account else doc.get("user_id")
-    apply_category(
-        doc,
-        _load_merchant_memory(user_id=_sms_uid),
-        credit_card_accounts=list_credit_cards(credit_cards_col, user_id=_sms_uid),
-        salary_needles=_load_salary_needles(user_id=_sms_uid),
-        people_patterns=_load_people_patterns(user_id=_sms_uid),
-    )
-
-    # Soft dedupe across SMS/statement/email (subject no longer poisons raw_text)
-    dup = _find_duplicate_transaction(doc)
-    if dup:
-        _log_webhook_event(
-            {
-                "stored": False,
-                "reason": "duplicate_email",
-                "channel": "email",
-                "existing_id": str(dup["_id"]),
-                "from": sender,
-                "subject": subject[:120],
-            }
-        )
-        return {
-            "stored": False,
-            "reason": "duplicate — already tracked (likely via SMS)",
-            "existing_id": str(dup["_id"]),
-        }
-
-    result = transactions.insert_one(doc)
-    if not result.inserted_id:
-        raise HTTPException(status_code=500, detail="Failed to store email transaction")
-
-    _log_webhook_event(
+    return _save_alert(
         {
-            "stored": True,
-            "channel": "email",
-            "id": str(result.inserted_id),
-            "from": sender,
-            "subject": subject[:120],
-            "amount": txn.get("amount"),
-            "type": txn.get("type"),
-            "category": doc.get("category"),
-        }
+            **txn,
+            "sender": fields["from"] or "EMAIL",
+            "source": "email",
+            "email_subject": fields["subject"] or None,
+            "received_at": datetime.now(timezone.utc),
+        },
+        linked,
+        channel="email",
     )
-
-    advisor_nudge = None
-    try:
-        from advisor_presence import on_new_transaction
-
-        advisor_nudge = on_new_transaction(
-            txn={**doc, "_id": result.inserted_id},
-            memories=advisor_memories,
-            sessions=advisor_chat_sessions,
-            learned_facts=user_learned_facts,
-            goals_col=planning_goals,
-            transactions=transactions,
-            user_id=_sms_uid,
-        )
-    except Exception as exc:  # noqa: BLE001
-        print(f"Warning: advisor live nudge skipped: {exc}")
-
-    return {
-        "stored": True,
-        "id": str(result.inserted_id),
-        "transaction": {**txn, "category": doc.get("category"), "mcc": doc.get("mcc")},
-        "advisor_nudge": advisor_nudge,
-    }
 
 
 @app.post("/email-webhook/{token}")
 async def receive_email_with_token(token: str, request: Request):
     """Private link for bank alert emails (Resend inbound / forwarder / Zapier)."""
-    linked = find_linked_by_token(linked_accounts_col, token)
-    if not linked:
-        _log_webhook_event(
-            {
-                "stored": False,
-                "reason": "bad_email_webhook_token",
-                "channel": "email",
-                "token_preview": (token[:6] + "…") if token else "",
-            }
-        )
-        raise HTTPException(
-            status_code=status.HTTP_401_UNAUTHORIZED,
-            detail=(
-                "This email link is unknown or turned off. "
-                "Open Tally → Phones and copy a fresh email link."
-            ),
-        )
+    linked = await _linked_for_token(request, token, channel="email")
     return await _ingest_email_request(request, linked_account=linked)
 
 
@@ -2294,8 +2129,6 @@ async def resend_inbound_webhook(request: Request):
                 "stored": False,
                 "reason": "unknown_inbound_recipient",
                 "channel": "email",
-                "to": data.get("to"),
-                "subject": str(data.get("subject") or "")[:120],
             }
         )
         return {
@@ -2303,14 +2136,13 @@ async def resend_inbound_webhook(request: Request):
             "reason": "Unknown recipient — forward to your personal inbound address from Accounts",
         }
 
-    linked = find_linked_by_token(linked_accounts_col, token)
+    linked = await run_in_threadpool(find_linked_by_inbound, linked_accounts_col, token)
     if not linked:
         _log_webhook_event(
             {
                 "stored": False,
                 "reason": "bad_inbound_token",
                 "channel": "email",
-                "token_preview": token[:6] + "…",
             }
         )
         raise HTTPException(status_code=401, detail="Inbound address not linked to an active account")
@@ -2320,7 +2152,7 @@ async def resend_inbound_webhook(request: Request):
         return {"stored": False, "reason": "missing email_id in webhook"}
 
     try:
-        full = fetch_received_email(email_id)
+        full = await run_in_threadpool(fetch_received_email, email_id)
         # The webhook body is untrusted until verified; route by the fetched email's own recipients.
         fetched_to = full.get("to") or []
         if isinstance(fetched_to, str):
@@ -2334,9 +2166,9 @@ async def resend_inbound_webhook(request: Request):
                 "stored": False,
                 "reason": "resend_fetch_failed",
                 "channel": "email",
-                "error": str(exc)[:200],
                 "email_id": email_id,
-            }
+            },
+            linked,
         )
         raise HTTPException(
             status_code=502,
@@ -2361,9 +2193,8 @@ async def paste_bank_email(payload: EmailPastePayload, request: Request):
     user = getattr(request.state, "user", None)
     if not user:
         raise HTTPException(status_code=401, detail="Please log in")
-    linked = linked_accounts_col.find_one(
-        {"user_id": user["_id"], "active": {"$ne": False}},
-        sort=[("linked_at", 1)],
+    linked = await run_in_threadpool(
+        ensure_default_linked_account, linked_accounts_col, user_id=user["_id"]
     )
     forced = {
         "from": payload.from_address,
@@ -2404,7 +2235,8 @@ async def upload_statement(
 
     pdf_password = (password or "").strip() or None
     try:
-        return _run_statement_langgraph(
+        return await run_in_threadpool(
+            _run_statement_langgraph,
             raw,
             file.filename or name,
             bank=bank_s,

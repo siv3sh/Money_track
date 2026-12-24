@@ -10,6 +10,8 @@ from typing import Sequence
 import httpx
 import numpy as np
 
+from llm import BANK_TEXT_AI
+
 EMBED_DIM = 768
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 EMBED_MODEL = os.getenv("EMBEDDING_MODEL", "text-embedding-004")
@@ -73,7 +75,7 @@ def gemini_embed(text: str) -> list[float] | None:
 
 
 def embed_text(text: str) -> list[float]:
-    return gemini_embed(text) or local_hash_embed(text)
+    return (gemini_embed(text) if BANK_TEXT_AI else None) or local_hash_embed(text)
 
 
 def embed_batch(texts: Sequence[str]) -> list[list[float]]:

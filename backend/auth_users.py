@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
@@ -295,6 +296,10 @@ def ensure_default_linked_account(
     return doc
 
 
+def _iso(value: Any) -> Any:
+    return value.isoformat() if isinstance(value, datetime) else value
+
+
 def serialize_linked_account(
     doc: dict[str, Any],
     *,
@@ -314,11 +319,15 @@ def serialize_linked_account(
         "last_seen_at": doc["last_seen_at"].isoformat()
         if isinstance(doc.get("last_seen_at"), datetime)
         else doc.get("last_seen_at"),
+        "last_contact_at": _iso(doc.get("last_contact_at")),
+        "last_result": doc.get("last_result"),
+        "last_email_at": _iso(doc.get("last_email_at")),
         "active": bool(doc.get("active", True)),
         "platform": doc.get("platform"),
     }
     if include_token:
         out["webhook_token"] = token
+        out["gmail_forward_code"] = doc.get("gmail_forward_code")
         base = webhook_base.rstrip("/")
         out["webhook_url"] = f"{base}/sms-webhook/{token}" if token else None
         out["email_webhook_url"] = f"{base}/email-webhook/{token}" if token else None
@@ -334,6 +343,19 @@ def find_linked_by_token(linked_accounts: Collection, token: str) -> dict[str, A
     if not token:
         return None
     return linked_accounts.find_one({"webhook_token": token, "active": {"$ne": False}})
+
+
+def find_linked_by_inbound(linked_accounts: Collection, local_part: str) -> dict[str, Any] | None:
+    """Match a forwarding address. Mail systems lowercase it, but link tokens are mixed case."""
+    local_part = (local_part or "").strip()
+    if not local_part:
+        return None
+    return linked_accounts.find_one(
+        {
+            "webhook_token": {"$regex": f"^{re.escape(local_part)}$", "$options": "i"},
+            "active": {"$ne": False},
+        }
+    )
 
 
 def authenticate_user(users: Collection, email: str, password: str) -> dict[str, Any]:

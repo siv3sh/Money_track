@@ -16,6 +16,9 @@ OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "llama3.2")
 OLLAMA_CHAT_MODEL = os.getenv("OLLAMA_CHAT_MODEL", "llama3:8b")
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "")
 GEMINI_MODEL = os.getenv("GEMINI_MODEL", "gemini-2.5-flash")
+# Off by default: customers' bank messages stay on our server. When on, alerts and statement
+# lines our own rules cannot read (and import matching text) are sent to the provider above.
+BANK_TEXT_AI = os.getenv("BANK_TEXT_AI", "").strip().lower() in {"1", "true", "yes", "on"}
 # auto | ollama | gemini
 LLM_PROVIDER = os.getenv("LLM_PROVIDER", "auto").strip().lower()
 

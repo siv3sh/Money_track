@@ -6,7 +6,7 @@ import html as html_lib
 import re
 from typing import Any, Optional
 
-from parser import Transaction, parse_sms
+from parser import Transaction, is_unsettled_alert, narration_has_money_token, parse_sms
 
 _TAG_RE = re.compile(r"<[^>]+>")
 _WS_RE = re.compile(r"[ \t]+\n")
@@ -72,15 +72,55 @@ def normalize_email_payload(data: dict[str, Any] | None) -> dict[str, str]:
     }
 
 
+_GMAIL_CODE_RE = re.compile(r"(?:\(#|confirmation\s+code:?\s*)(\d{6,12})", re.IGNORECASE)
+
+
+def gmail_forwarding_code(fields: dict[str, str]) -> str | None:
+    """The code Gmail mails to a new forwarding address before it will forward anything."""
+    if "forwarding-noreply@google.com" not in (fields.get("from") or "").lower():
+        return None
+    hit = _GMAIL_CODE_RE.search(f"{fields.get('subject')}\n{fields.get('text') or html_to_text(fields.get('html') or '')}")
+    return hit.group(1) if hit else None
+
+
+_OTP_MAIL_RE = re.compile(
+    r"\b(?:is|your|the|enter|use)\s+(?:the\s+|your\s+)?(?:otp|one[\s-]?time\s+password)\b"
+    r"(?=[^\n]{0,40}\d{4,8}\b)|\b\d{4,8}\s+is\s+(?:your\s+|the\s+)?(?:otp|one[\s-]?time)",
+    re.IGNORECASE,
+)
+_MOVED_RE = re.compile(
+    r"\b(?:debited|credited|spent|withdrawn|deposited|received|paid|sent)\b", re.IGNORECASE
+)
+# Every bank mail ends with these, and "do not share your OTP" used to reject the whole alert.
+_FOOTER_RE = re.compile(
+    r"\b(?:never|do\s+not|don'?t)\s+(?:share|disclose|reply)\b|\bif\s+(?:you\s+(?:did|have)\s+not|not\s+(?:done\s+by\s+)?you)\b"
+    r"|\botp\b|\bunsubscribe\b|\bclick\s+here\b|\boffers?\b",
+    re.IGNORECASE,
+)
+
+
+def alert_sentences(plain: str) -> str:
+    """Just the sentences that say what moved, without greeting, security notes and footer."""
+    if _OTP_MAIL_RE.search(plain):
+        return ""
+    parts = [p.strip() for p in re.split(r"\n+|(?<=[.!?])\s+(?=[A-Z])", plain) if p.strip()]
+    for i, part in enumerate(parts):
+        if narration_has_money_token(part) and _MOVED_RE.search(part):
+            if is_unsettled_alert(part):
+                return ""
+            # The next lines usually hold the reference number and balance.
+            tail = [p for p in parts[i + 1 : i + 4] if not _FOOTER_RE.search(p)]
+            return " ".join([part, *tail])
+    return plain
+
+
 def email_body_for_parse(*, subject: str, text: str, html: str) -> str:
     # Subject stays out of parse/fingerprint text so SMS↔email soft dedupe works.
     plain = text.strip() or html_to_text(html)
     if not plain and subject.strip():
         # Last resort only when body is empty (some forwarders put amount in subject)
         plain = subject.strip()
-    if len(plain) > 6000:
-        plain = plain[:6000]
-    return plain
+    return alert_sentences(plain[:6000])
 
 
 def parse_bank_email(
@@ -102,5 +142,5 @@ def parse_bank_email(
     # Prefer local-part / domain brand for merchant_label bank detection
     if "@" in sender_hint:
         local, _, domain = sender_hint.partition("@")
-        sender_hint = f"{local} {domain.split('.')[0]}"
+        sender_hint = f"{local} {domain.strip('> ').replace('.', ' ')}"
     return parse_sms(sender_hint[:80], body, use_llm=use_llm)

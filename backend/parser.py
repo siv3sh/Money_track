@@ -1,7 +1,7 @@
 import re
 from typing import Any, Literal, NotRequired, Optional, TypedDict
 
-from llm import LLMError, extract_json, get_provider
+from llm import BANK_TEXT_AI, LLMError, extract_json, get_provider
 
 # purchase = real card spend; others are informational (do not store as ledger spend)
 CreditCardSmsKind = Literal["purchase", "payment", "statement", "limit_alert"]
@@ -588,7 +588,7 @@ def _detect_card_type(text_lower: str) -> Optional[str]:
     return "bank_account"
 
 
-def _detect_bank(sender: str, body: str = "") -> Optional[str]:
+def detect_bank(sender: str, body: str = "") -> Optional[str]:
     cleaned = re.sub(r"[^A-Za-z0-9]", "", (sender or "")).upper()
     if cleaned:
         for key, name in sorted(BANK_SENDER_MAP.items(), key=lambda kv: -len(kv[0])):
@@ -794,7 +794,7 @@ def _parse_sms_regex(sender: str, body: str) -> Optional[Transaction]:
     if is_phantom_bank_ref_amount(amount, text, txn_type):
         return None
 
-    bank = _detect_bank(sender, text)
+    bank = detect_bank(sender, text)
     if bank not in ALLOWED_BANKS:
         return None
 
@@ -865,7 +865,7 @@ def _txn_from_llm_obj(obj: Any, sender: str, raw_text: str) -> Optional[Transact
         rf"(?<!\d){re.escape(token)}(?!\d)", blob
     ):
         return None
-    bank = obj.get("bank") if obj.get("bank") in ALLOWED_BANKS else _detect_bank(sender, raw_text)
+    bank = obj.get("bank") if obj.get("bank") in ALLOWED_BANKS else detect_bank(sender, raw_text)
     if bank not in ALLOWED_BANKS:
         return None
     last4 = obj.get("account_last4")
@@ -933,7 +933,7 @@ def parse_messages_llm(items: list[tuple[str, str]]) -> list[Optional[Transactio
         if not text or _is_spam_or_non_txn(text.lower()) or not re.search(r"\d", text):
             continue
         pending.append(i)
-    if not pending:
+    if not pending or not BANK_TEXT_AI:
         return out
     try:
         provider = get_provider()
@@ -983,9 +983,19 @@ def parse_sms(sender: str, body: str, *, use_llm: bool = True) -> Optional[Trans
     if txn is not None:
         return txn
     # Phones forward more than bank alerts, so personal texts must never reach the AI provider.
-    if use_llm and re.search(r"\d", text) and _detect_bank(sender, text) in ALLOWED_BANKS:
+    if use_llm and BANK_TEXT_AI and re.search(r"\d", text) and detect_bank(sender, text) in ALLOWED_BANKS:
         return _parse_sms_llm(sender, text)
     return None
+
+
+def looks_like_payment_alert(sender: str, body: str) -> bool:
+    """A bank message about money moving, whether or not we could read it."""
+    return bool(
+        detect_bank(sender, body) in ALLOWED_BANKS
+        and not _is_spam_or_non_txn(body.lower())
+        and _SETTLED_RE.search(body)
+        and (AMOUNT_RE.search(body) or BARE_AMOUNT_RE.search(body))
+    )
 
 
 if __name__ == "__main__":

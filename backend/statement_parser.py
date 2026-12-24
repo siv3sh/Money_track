@@ -16,7 +16,7 @@ from typing import Any, Optional
 from parser import (
     ALLOWED_BANKS,
     Transaction,
-    _detect_bank,
+    detect_bank,
     _detect_card_type,
     coerce_amount,
     is_bank_ref_narration,
@@ -180,7 +180,7 @@ def enrich_imported_txn(txn: dict[str, Any], *, default_card_type: str = "bank_a
     raw = f"{txn.get('merchant') or ''} {txn.get('raw_text') or ''}".lower()
     bank = txn.get("bank")
     if not bank or bank not in ALLOWED_BANKS:
-        detected = _detect_bank(str(txn.get("sender") or ""), raw)
+        detected = detect_bank(str(txn.get("sender") or ""), raw)
         if detected in ALLOWED_BANKS:
             txn["bank"] = detected
 
