@@ -12,11 +12,14 @@ import {
 import { BankEmailSetupCard } from '../components/BankEmailSetupCard'
 import { ConnectStatusCard } from '../components/ConnectStatusCard'
 import { GuideSteps } from '../components/GuideSteps'
+import { PhoneConnection } from '../components/PhoneConnection'
 import { ChartCard, LoadingBlock, PageHeader } from '../components/ui'
 import { trackEvent } from '../lib/analytics'
 import {
   ANDROID_SMS_JSON_BODY,
+  ANDROID_SMS_REGEX,
   ANDROID_SMS_STEPS,
+  IOS_SHORTCUT_URL,
   IPHONE_SMS_STEPS,
 } from '../lib/setupGuide'
 
@@ -141,7 +144,7 @@ export function AccountsPage() {
     <div className="fade-in">
       <PageHeader
         title="Phones & email"
-        description="Connect bank SMS (main feed) and optional bank emails. One private link per phone."
+        description="Bank SMS for instant alerts, bank email so small payments are not missed."
         actions={
           <Link to="/getting-started" className="btn text-sm">
             Setup guide
@@ -213,8 +216,8 @@ export function AccountsPage() {
                             }`}
                           >
                             {row.last_seen_at
-                              ? `Last activity ${new Date(row.last_seen_at).toLocaleString('en-IN')}`
-                              : 'Waiting for first SMS — finish phone steps below'}
+                              ? `Last bank SMS ${new Date(row.last_seen_at).toLocaleString('en-IN')}`
+                              : 'Waiting for the first bank SMS'}
                           </p>
                         </div>
                         <div className="flex flex-wrap gap-2">
@@ -236,13 +239,27 @@ export function AccountsPage() {
                             )}
                           </button>
                           {isAndroid ? (
-                            <button
-                              type="button"
-                              className="btn gap-1.5 text-xs"
-                              onClick={() => void copy(ANDROID_SMS_JSON_BODY, `${row.id}-json`)}
-                            >
-                              {copiedId === `${row.id}-json` ? 'Copied' : 'Copy JSON body'}
-                            </button>
+                            <>
+                              <button
+                                type="button"
+                                className="btn gap-1.5 text-xs"
+                                onClick={() => void copy(ANDROID_SMS_REGEX, `${row.id}-filter`)}
+                              >
+                                {copiedId === `${row.id}-filter` ? 'Copied' : 'Copy filter'}
+                              </button>
+                              <button
+                                type="button"
+                                className="btn gap-1.5 text-xs"
+                                onClick={() => void copy(ANDROID_SMS_JSON_BODY, `${row.id}-json`)}
+                              >
+                                {copiedId === `${row.id}-json` ? 'Copied' : 'Copy body text'}
+                              </button>
+                            </>
+                          ) : null}
+                          {isIos && IOS_SHORTCUT_URL ? (
+                            <a className="btn text-xs" href={IOS_SHORTCUT_URL} target="_blank" rel="noreferrer">
+                              Get the Tally shortcut
+                            </a>
                           ) : null}
                           <button
                             type="button"
@@ -255,6 +272,7 @@ export function AccountsPage() {
                       </div>
                       {expanded ? (
                         <div className="mt-3 space-y-3 rounded-xl border border-[var(--border)] bg-[var(--surface)] p-3">
+                          <PhoneConnection account={row} onUpdate={setItems} />
                           <div>
                             <p className="mb-1 text-[11px] font-medium uppercase tracking-wide text-[var(--muted)]">
                               SMS link

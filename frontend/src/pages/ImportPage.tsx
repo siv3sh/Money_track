@@ -8,7 +8,6 @@ import {
 } from '../api'
 import { LedgerAmount } from '../components/LedgerAmount'
 import { PageHeader } from '../components/ui'
-import { formatINR } from '../lib/format'
 
 function PipelineTicks({
   stages,

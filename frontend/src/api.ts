@@ -62,6 +62,16 @@ export type AuthUser = {
   billing_enabled?: boolean
 }
 
+/** What happened to the newest message a phone sent. */
+export type PhoneResult =
+  | 'saved'
+  | 'duplicate'
+  | 'test'
+  | 'ignored'
+  | 'unread'
+  | 'empty'
+  | 'placeholder'
+
 export type LinkedAccount = {
   id: string
   kind: string
@@ -69,6 +79,10 @@ export type LinkedAccount = {
   label: string
   linked_at?: string | null
   last_seen_at?: string | null
+  last_contact_at?: string | null
+  last_result?: PhoneResult | null
+  last_email_at?: string | null
+  gmail_forward_code?: string | null
   active?: boolean
   platform?: string | null
   webhook_token?: string
@@ -1119,8 +1133,17 @@ export function saveLiabilities(
   })
 }
 
-export function exportDataUrl(format: 'json' | 'csv' = 'json'): string {
-  return `${API_BASE}/export?format=${format}`
+export async function downloadExport(format: 'json' | 'csv'): Promise<void> {
+  const res = await fetch(`${API_BASE}/export?format=${format}`, {
+    headers: { Authorization: `Bearer ${getStoredToken() ?? ''}` },
+  })
+  if (!res.ok) throw new Error(await readErrorDetail(res, 'Could not download your data'))
+  const url = URL.createObjectURL(await res.blob())
+  const link = document.createElement('a')
+  link.href = url
+  link.download = `tally-export.${format}`
+  link.click()
+  URL.revokeObjectURL(url)
 }
 
 export { API_BASE }

@@ -21,7 +21,7 @@ import {
 import { ChartCard, KpiCard, LoadingBlock, PageHeader } from '../components/ui'
 import { LedgerAmount } from '../components/LedgerAmount'
 import { AdvisorVoiceBanner } from '../components/AdvisorVoiceBanner'
-import { exportDataUrl } from '../api'
+import { downloadExport } from '../api'
 import { formatDate, formatINR } from '../lib/format'
 import { transactionsHref } from '../lib/transactionsLink'
 
@@ -81,14 +81,14 @@ export function WealthPage() {
               <FileSpreadsheet size={14} />
               Import INDmoney
             </Link>
-            <a className="btn" href={exportDataUrl('json')} download>
+            <button type="button" className="btn" onClick={() => void downloadExport('json')}>
               <Download size={14} />
               JSON
-            </a>
-            <a className="btn" href={exportDataUrl('csv')} download>
+            </button>
+            <button type="button" className="btn" onClick={() => void downloadExport('csv')}>
               <Download size={14} />
               CSV
-            </a>
+            </button>
           </div>
         }
       />

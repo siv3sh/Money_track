@@ -13,7 +13,8 @@ type Props = {
 export function ConnectStatusCard({ accounts, inboundConfigured, compact }: Props) {
   const phones = accounts.filter((a) => a.kind !== 'email')
   const hasPhone = phones.length > 0
-  const smsLive = phones.some((a) => Boolean(a.last_seen_at))
+  const smsLive = phones.some((a) => Boolean(a.last_seen_at) || a.last_result === 'test')
+  const emailLive = accounts.some((a) => Boolean(a.last_email_at))
   const forwardReady = inboundConfigured && phones.some((a) => Boolean(a.inbound_email))
 
   const items = [
@@ -28,20 +29,22 @@ export function ConnectStatusCard({ accounts, inboundConfigured, compact }: Prop
     {
       id: 'sms',
       done: smsLive,
-      label: smsLive ? 'First SMS received' : 'Waiting for first bank SMS',
+      label: smsLive ? 'Phone is sending messages' : 'Waiting for the first message',
       hint: smsLive
-        ? 'Automation is working — check Transactions'
-        : 'Paste the link into Shortcuts / MacroDroid, then wait for a bank alert',
+        ? 'New bank alerts appear in Transactions'
+        : 'Follow the phone steps, then text yourself TALLY TEST Rs 1',
       to: smsLive ? '/transactions' : '/accounts',
       icon: Smartphone,
     },
     {
       id: 'email',
-      done: forwardReady,
-      label: forwardReady ? 'Email auto-forward ready' : 'Bank email (optional)',
-      hint: forwardReady
-        ? 'Copy your address and add a Gmail filter'
-        : 'Paste one bank email anytime — auto-forward when available',
+      done: emailLive,
+      label: emailLive ? 'Bank email is arriving' : 'Connect bank email',
+      hint: emailLive
+        ? 'Small payments without an SMS are covered'
+        : forwardReady
+          ? 'Banks may stop SMS for payments of ₹500 or less, so email covers those'
+          : 'Paste a bank email anytime',
       to: '/accounts',
       icon: Mail,
     },
@@ -55,7 +58,7 @@ export function ConnectStatusCard({ accounts, inboundConfigured, compact }: Prop
       subtitle={
         compact
           ? `${doneCount} of ${items.length} ready`
-          : 'SMS first — email is optional. Tap an item for the next step.'
+          : 'Phone first, then bank email. Tap an item for the next step.'
       }
     >
       <ul className={compact ? 'space-y-2' : 'space-y-3'}>

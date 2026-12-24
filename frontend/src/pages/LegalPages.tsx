@@ -1,6 +1,8 @@
 import type { ReactNode } from 'react'
 import { Link } from 'react-router-dom'
 
+const SUPPORT_EMAIL = (import.meta.env.VITE_SUPPORT_EMAIL as string | undefined)?.trim() || ''
+
 function BrandMark() {
   return (
     <div
@@ -55,7 +57,7 @@ function LegalShell({
 
 export function PrivacyPage() {
   return (
-    <LegalShell title="Privacy Policy" updated="23 September 2026">
+    <LegalShell title="Privacy Policy" updated="24 December 2026">
       <p>
         Tally (“we”, “the Service”) is a personal SMS/UPI ledger: it helps you capture and organize
         transaction data from bank SMS, optional bank-alert emails, and files you upload. This policy
@@ -72,7 +74,8 @@ export function PrivacyPage() {
         </li>
         <li>
           <strong className="text-[var(--text)]">Transaction data:</strong> amounts, merchants, dates,
-          categories, and related metadata parsed from SMS/email/imports you send to the Service.
+          categories, and the text of the bank alert or statement line each transaction came from, so
+          you can check it.
         </li>
         <li>
           <strong className="text-[var(--text)]">Device linkage:</strong> per-device webhook tokens so your
@@ -84,7 +87,8 @@ export function PrivacyPage() {
         </li>
         <li>
           <strong className="text-[var(--text)]">Usage:</strong> basic operational logs needed to run and
-          secure the Service (never full SMS bodies or full account numbers in persistent logs).
+          secure the Service. If your phone sends us a message that is not a bank transaction, such as a
+          one-time password or a personal text, we record only that something arrived, never its text.
         </li>
       </ul>
 
@@ -110,9 +114,9 @@ export function PrivacyPage() {
       </h2>
       <p>
         We do not sell your personal or financial data. Infrastructure providers (hosting, database, email
-        delivery) process data only to operate the Service under their terms. AI providers may receive
-        prompts derived from your ledger when you use advisor features — treat that as sensitive and
-        disable advisor features in Profile if you prefer not to use them.
+        delivery) process data only to operate the Service under their terms. We do not send your bank
+        messages to AI providers. If you use an optional AI feature, a summary of your ledger is sent to
+        the AI provider to answer you.
       </p>
 
       <h2 className="font-[family-name:var(--font-display)] text-lg font-semibold text-[var(--text)]">
@@ -135,8 +139,15 @@ export function PrivacyPage() {
         Contact
       </h2>
       <p>
-        Questions about privacy: reach the operator via the email associated with your account signup or
-        the project repository maintainer.
+        Questions about privacy, or a request to see, correct or delete your data:{' '}
+        {SUPPORT_EMAIL ? (
+          <a className="font-medium text-[var(--sapphire)] hover:underline" href={`mailto:${SUPPORT_EMAIL}`}>
+            {SUPPORT_EMAIL}
+          </a>
+        ) : (
+          'reply to any email from Tally'
+        )}
+        . You can also download or delete everything yourself in Profile.
       </p>
     </LegalShell>
   )
@@ -181,9 +192,8 @@ export function TermsPage() {
         Availability
       </h2>
       <p>
-        The Service may run on free-tier hosting that cold-starts after idle periods. We aim for
-        reliability but do not guarantee uninterrupted uptime or perfect parsing for every bank message
-        format.
+        We aim for reliability but do not guarantee uninterrupted uptime or perfect parsing for every
+        bank message format. Your bank’s own records are always the final word.
       </p>
 
       <h2 className="font-[family-name:var(--font-display)] text-lg font-semibold text-[var(--text)]">

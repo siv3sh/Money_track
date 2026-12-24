@@ -59,7 +59,6 @@ export function PricingPage() {
   }
 
   const price = cfg?.pro_price_label || '₹299/mo'
-  const trialDays = cfg?.trial_days ?? 14
   const billingOn = cfg?.billing_enabled !== false
 
   const startCheckout = async () => {
@@ -121,8 +120,8 @@ export function PricingPage() {
             The ledger is free.
           </h1>
           <p className="mx-auto mt-3 max-w-lg text-[var(--text-secondary)]">
-            Free forever for SMS → transactions → spending. Pro is optional support for the product —
-            never required to use Tally. {trialDays}-day trial when billing is on.
+            Free forever for SMS → transactions → spending. Pro is optional support for the product,
+            never required to use Tally.
           </p>
         </div>
 
@@ -144,8 +143,7 @@ export function PricingPage() {
 
         {!billingOn ? (
           <p className="mx-auto mt-8 max-w-lg rounded-xl border border-[var(--border)] bg-[var(--sheet)] px-4 py-3 text-center text-sm text-[var(--text-secondary)]">
-            Billing is not configured on this server yet — all features stay unlocked. Set Stripe
-            keys on the API to enable paywall.
+            Pro is not on sale yet. Everything in Tally is free today.
           </p>
         ) : null}
 
@@ -177,7 +175,7 @@ export function PricingPage() {
             </span>
             <h2 className="font-[family-name:var(--font-display)] text-xl font-semibold">Pro</h2>
             <p className="mt-1 text-3xl font-semibold tracking-tight">{price}</p>
-            <p className="mt-1 text-sm text-[var(--muted)]">{trialDays}-day free trial, then billed monthly</p>
+            <p className="mt-1 text-sm text-[var(--muted)]">Billed monthly. Cancel anytime.</p>
             <ul className="mt-6 space-y-2.5 text-sm text-[var(--text-secondary)]">
               {PRO_FEATURES.map((f) => (
                 <li key={f} className="flex gap-2">
@@ -203,15 +201,14 @@ export function PricingPage() {
                 onClick={() => void startCheckout()}
               >
                 {busy ? <Loader2 className="h-4 w-4 animate-spin" /> : <ArrowRight className="h-4 w-4" />}
-                {user?.trial_active ? 'Upgrade to Pro' : `Start ${trialDays}-day trial`}
+                {billingOn ? 'Upgrade to Pro' : 'Coming later'}
               </button>
             )}
           </div>
         </div>
 
         <p className="mt-8 text-center text-xs text-[var(--muted)]">
-          Not financial advice. Cancel anytime via the Stripe customer portal. India cards / UPI depend
-          on your Stripe Dashboard payment method settings.
+          Not financial advice.
         </p>
       </main>
     </div>

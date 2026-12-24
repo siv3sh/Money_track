@@ -251,6 +251,23 @@ export function LoginPage() {
           </>
         ) : null}
 
+        {mode === 'signup' ? (
+          <label className="flex items-start gap-2 text-xs leading-relaxed text-[var(--muted)]">
+            <input type="checkbox" required className="mt-0.5" />
+            <span>
+              I agree to the{' '}
+              <Link to="/terms" target="_blank" className="font-medium text-[var(--sapphire)] hover:underline">
+                Terms
+              </Link>{' '}
+              and to Tally reading the bank alerts I send it, as the{' '}
+              <Link to="/privacy" target="_blank" className="font-medium text-[var(--sapphire)] hover:underline">
+                Privacy Policy
+              </Link>{' '}
+              describes.
+            </span>
+          </label>
+        ) : null}
+
         {error ? (
           <p
             role="alert"

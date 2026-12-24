@@ -37,7 +37,7 @@ export function BankEmailSetupCard({
 }: Props) {
   const [showPaste, setShowPaste] = useState(!inboundConfigured)
   const forwardAddress = primary?.inbound_email ?? null
-  const hasActivity = Boolean(primary?.last_seen_at)
+  const lastEmail = primary?.last_email_at
   const liveReady = inboundConfigured && forwardAddress
 
   return (
@@ -45,8 +45,8 @@ export function BankEmailSetupCard({
       title="Bank alert emails"
       subtitle={
         liveReady
-          ? 'One Gmail filter → we parse debit/credit alerts automatically'
-          : 'Fastest path: paste a bank alert below. Auto-forward when a personal address is available.'
+          ? 'Banks must email you every payment, including small ones that no longer get an SMS'
+          : 'Paste a bank alert below to add it'
       }
     >
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
@@ -74,9 +74,9 @@ export function BankEmailSetupCard({
         </Link>
       </div>
 
-      {hasActivity ? (
+      {lastEmail ? (
         <p className="mb-4 text-xs text-[var(--muted)]">
-          Last activity {new Date(primary!.last_seen_at!).toLocaleString('en-IN')}
+          Last bank email {new Date(lastEmail).toLocaleString('en-IN')}
         </p>
       ) : (
         <p className="mb-4 text-xs text-[var(--muted)]">
@@ -112,9 +112,21 @@ export function BankEmailSetupCard({
             </div>
           </div>
 
+          {primary?.gmail_forward_code && !lastEmail ? (
+            <div
+              role="status"
+              className="rounded-xl border border-[var(--credit)]/30 bg-[var(--credit-soft)] p-4 text-sm"
+            >
+              <p className="text-[var(--text)]">Gmail’s confirmation code. Type it into Gmail and press Verify.</p>
+              <p className="mt-1 font-mono text-xl font-semibold tracking-widest text-[var(--text)]">
+                {primary.gmail_forward_code}
+              </p>
+            </div>
+          ) : null}
+
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] p-4">
             <p className="mb-3 text-sm font-medium text-[var(--text)]">
-              Gmail filter — paste into From
+              Tally filter: paste it into “Has the words”
             </p>
             <div className="mb-4 flex flex-col gap-2 sm:flex-row sm:items-start">
               <code className="block flex-1 break-all rounded-lg bg-[var(--surface-2)] px-2 py-1.5 text-[11px]">
@@ -128,16 +140,15 @@ export function BankEmailSetupCard({
                 {copiedId === 'gmail-filter' ? 'Copied' : 'Copy filter'}
               </button>
             </div>
-            <GuideSteps steps={GMAIL_FORWARD_STEPS.slice(1)} startAt={2} />
+            <GuideSteps steps={GMAIL_FORWARD_STEPS} />
           </div>
         </div>
       ) : (
         <div className="mb-4 rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm leading-relaxed text-[var(--muted)]">
           <p className="font-medium text-[var(--text)]">Paste is the easy path</p>
           <p className="mt-1">
-            Copy any bank debit/credit email → paste below → Save. Same ledger as SMS. When
-            auto-forward is enabled on the server, a personal address appears here for Gmail
-            filters — until then, paste is fully supported.
+            Copy a bank payment email, paste it below and save. Automatic forwarding is not
+            available yet.
           </p>
         </div>
       )}

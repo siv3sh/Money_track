@@ -5,6 +5,7 @@ import {
   createLearnedFact,
   deleteAccountRequest,
   deleteLearnedFact,
+  downloadExport,
   fetchLearnedFacts,
   setStoredToken,
   type LearnedFact,
@@ -548,6 +549,25 @@ export function ProfilePage() {
             {changingPassword ? 'Updating…' : 'Update password'}
           </button>
         </form>
+      </ChartCard>
+
+      <ChartCard title="Download your data" subtitle="Every transaction Tally holds for you">
+        <div className="flex gap-2">
+          {(['csv', 'json'] as const).map((format) => (
+            <button
+              key={format}
+              type="button"
+              className="btn"
+              onClick={() =>
+                void downloadExport(format).catch((err: unknown) =>
+                  setError(err instanceof Error ? err.message : 'Could not download your data'),
+                )
+              }
+            >
+              {format === 'csv' ? 'Spreadsheet (CSV)' : 'JSON'}
+            </button>
+          ))}
+        </div>
       </ChartCard>
 
       <ChartCard

@@ -1,7 +1,15 @@
 /** End-to-end setup copy — single source for Setup, Getting Started, and Accounts. */
 
+/** Gmail search for bank payment alerts. Banks moved to .bank.in; older senders are kept too. */
 export const GMAIL_BANK_FILTER =
-  'from:(alerts@hdfcbank.net OR alerts@icicibank.com OR notice@axisbank.com OR ebanking@kotak.com OR alerts@sbi.co.in OR notification@yesbank.in)'
+  'from:(bank.in OR hdfcbank OR icicibank OR axisbank OR kotak OR sbi.co.in OR federalbank OR southindianbank OR sib.co.in) (debited OR credited OR spent)'
+
+/** iCloud link to the ready-made iPhone shortcut. Unset: the guide shows how to build it. */
+export const IOS_SHORTCUT_URL =
+  (import.meta.env.VITE_IOS_SHORTCUT_URL as string | undefined)?.trim() || ''
+
+/** MacroDroid regex: only messages about money leave the phone. */
+export const ANDROID_SMS_REGEX = '(?i)\\b(rs|inr)\\.?\\s?\\d|₹|debited|credited'
 
 export type GuideStep = {
   title: string
@@ -24,124 +32,111 @@ export type SetupChapter = {
 export const SETUP_INTRO = {
   title: 'Set up Tally',
   subtitle:
-    'About 5–10 minutes once. Connect the phone that gets bank SMS — that is the main feed. Bank email is optional later.',
+    'About 10 minutes, once. First your phone for instant alerts, then bank email so small payments are not missed.',
 }
 
-/** MacroDroid HTTP body — copy-paste into Content / Body field. */
+/** MacroDroid HTTP body. {sms_number} and {sms_message} are MacroDroid's own variable names. */
 export const ANDROID_SMS_JSON_BODY =
-  '{"sender":"[sms_from]","body":"[sms_body]"}'
+  '{"sender":"{sms_number}","body":"{sms_message}"}'
+
+const IPHONE_ACTION_STEP: GuideStep = IOS_SHORTCUT_URL
+  ? {
+      title: 'Add the Tally shortcut to your iPhone',
+      bullets: [
+        'Tap “Get the Tally shortcut” above, then Add Shortcut.',
+        'When it asks for your link, paste your Tally SMS link.',
+      ],
+    }
+  : {
+      title: 'Make a shortcut that sends one message to Tally',
+      bullets: [
+        'Open the Shortcuts app → + → name it “Tally”.',
+        'Add the action “Get Contents of URL” and paste your Tally SMS link as the URL.',
+        'Open its options: Method → POST, Request Body → JSON.',
+        'Add one Text field named body. For its value pick the blue Shortcut Input chip.',
+      ],
+      warning: 'Pick the blue chip. Typing the words “Shortcut Input” sends only those words.',
+    }
 
 export const IPHONE_SMS_STEPS: GuideStep[] = [
+  IPHONE_ACTION_STEP,
   {
-    title: 'Open the Shortcuts app',
-    body: 'Pre-installed on iPhone — blue-and-pink icon. Keep this Tally tab open so you can copy the SMS link again.',
-  },
-  {
-    title: 'Create an automation for incoming SMS',
+    title: 'Run it when a bank message arrives',
     bullets: [
-      'Tap Automation → + (top right).',
-      'Choose Message / “Message” received.',
-      'Start with Any Sender (narrow to banks later).',
-      'Tap Next.',
+      'Shortcuts → Automation → + → Message.',
+      'Leave the sender open. Under Message Contains type Rs',
+      'Choose Run Immediately, tap Next, then pick your Tally shortcut.',
+      'Do the same again with INR. If you bank with SBI, once more with debited.',
     ],
+    tip: 'Banks word alerts differently, so two or three automations catch them all. Tally stores each payment once.',
   },
   {
-    title: 'Add “Get Contents of URL”',
+    title: 'Send yourself a test',
     bullets: [
-      'Add Action → search “Get Contents of URL”.',
-      'URL field → paste your Tally SMS link (Copy SMS link above).',
-      'Method → POST (not GET).',
-      'Show More → Request Body → JSON.',
-      'Add two fields with blue chips: sender = Sender, body = Message Contents.',
-    ],
-    tip: 'If the body is empty or GET is selected, nothing will arrive in Tally.',
-  },
-  {
-    title: 'Run without asking',
-    bullets: [
-      'Turn off “Ask Before Running”.',
-      'Save the automation.',
-    ],
-  },
-  {
-    title: 'Confirm in Tally',
-    bullets: [
-      'Wait for one real bank SMS (or have someone text you).',
-      'Open Transactions — amount should appear within a few seconds.',
+      'Text your own number: TALLY TEST Rs 1',
+      'This page turns green when it arrives. No need to wait for a bank message.',
     ],
   },
 ]
 
 export const ANDROID_SMS_STEPS: GuideStep[] = [
   {
-    title: 'Install MacroDroid',
-    body: 'Free on the Play Store. Keep this Tally tab open to copy the SMS link and JSON body.',
+    title: 'Install MacroDroid from the Play Store',
+    body: 'It is free for this. Allow SMS when it asks. Open Tally on the same phone so you can copy the texts below.',
   },
   {
-    title: 'Allow SMS permission',
-    body: 'When asked, allow SMS read so MacroDroid can see bank alerts.',
-  },
-  {
-    title: 'Create a macro',
+    title: 'Add a macro that starts on an SMS',
     bullets: [
-      'Tap + → Trigger → Phone/SMS → SMS Received.',
-      'You can filter by bank sender later.',
+      'Add Macro → Trigger → SMS Received → Any Number.',
+      'For the message text choose Contains, turn on Enable Regex and paste the Tally filter.',
     ],
+    tip: 'With the filter, only messages about money leave your phone.',
   },
   {
-    title: 'Add HTTP Request (POST)',
+    title: 'Send it to Tally',
     bullets: [
-      'Action → Connectivity → HTTP Request.',
-      'Method: POST · Content type: application/json.',
-      'URL: paste your Tally SMS link (Copy SMS link above).',
-      'Body: paste the JSON template (Copy JSON body) — MacroDroid fills [sms_from] / [sms_body].',
+      'Action → HTTP Request → method POST.',
+      'URL: paste your Tally SMS link.',
+      'Content type: application/json. Content body: paste the Tally body text.',
+      'Save the macro and turn it on.',
     ],
-    tip: 'Use the Copy JSON body button on Accounts / Setup so the braces and quotes stay exact.',
+    tip: 'Copy the body text with the button. The names in curly brackets must stay exactly as they are.',
   },
   {
-    title: 'Keep MacroDroid alive',
-    bullets: [
-      'Phone Settings → Apps → MacroDroid → Battery → Unrestricted.',
-    ],
-    warning: 'Xiaomi / Oppo / Vivo often kill background apps — whitelist MacroDroid.',
+    title: 'Keep MacroDroid running',
+    bullets: ['Phone Settings → Apps → MacroDroid → Battery → Unrestricted.'],
+    warning: 'Xiaomi, Oppo, Vivo and Realme phones also need Autostart turned on for MacroDroid.',
   },
   {
-    title: 'Confirm in Tally',
+    title: 'Send yourself a test',
     bullets: [
-      'Wait for a bank SMS, then open Transactions.',
+      'Text your own number: TALLY TEST Rs 1',
+      'This page turns green when it arrives. No need to wait for a bank message.',
     ],
   },
 ]
 
 export const GMAIL_FORWARD_STEPS: GuideStep[] = [
   {
-    title: 'Copy your forwarding address',
-    body: 'On Accounts, tap Copy address under Bank alert emails. It looks like name@your-domain — unique to you.',
+    title: 'Turn on email alerts at your bank',
+    body: 'In your bank’s app or net banking, check that your email address is there and that transaction alerts by email are on.',
   },
   {
-    title: 'Open Gmail settings on a computer',
-    body: 'Gmail app on phone works too, but filters are easier on desktop: Settings → See all settings → Filters and Blocked Addresses.',
-  },
-  {
-    title: 'Create a filter for bank senders',
+    title: 'Give Gmail your Tally address',
     bullets: [
-      'Click Create a new filter.',
-      'In the From field, paste the bank filter text (Accounts has a Copy filter button for HDFC, ICICI, Axis, Kotak, SBI, Yes Bank).',
-      'Click Create filter.',
+      'On a computer, open Gmail → Settings → See all settings → Forwarding and POP/IMAP.',
+      'Add a forwarding address → paste your Tally address.',
+      'Gmail sends a code to that address. It appears on this page within a minute. Type it into Gmail and press Verify.',
     ],
+    warning: 'Leave “Disable forwarding” selected. The next step forwards bank alerts only, not your whole inbox.',
   },
   {
-    title: 'Forward matching emails only',
+    title: 'Forward bank alerts only',
     bullets: [
-      'Tick Forward it to → choose or add your Tally address.',
-      'Gmail may email you once to verify forwarding — click the link in that email.',
-      'Save the filter.',
+      'Settings → Filters and Blocked Addresses → Create a new filter.',
+      'Paste the Tally filter into “Has the words”, then Create filter.',
+      'Tick “Forward it to”, choose your Tally address, then Create filter.',
     ],
-    tip: 'Only bank alerts you forward are parsed. Newsletters and OTPs in your inbox are untouched.',
-  },
-  {
-    title: 'Confirm in Tally',
-    body: 'The next debit/credit email should show in Transactions within seconds, same as SMS.',
   },
 ]
 
@@ -179,8 +174,8 @@ export const FULL_SETUP_JOURNEY: SetupChapter[] = [
         body: 'Accounts shows platform steps under each phone. On Android, also copy the JSON body template.',
       },
       {
-        title: 'Wait for one real bank SMS',
-        body: 'Open Transactions — you should see amount, merchant, and category.',
+        title: 'Send yourself a test',
+        body: 'Text your own number: TALLY TEST Rs 1. The phone’s card turns green when it arrives.',
       },
     ],
     cta: { label: 'Open Phones & email', to: '/accounts' },
@@ -188,10 +183,9 @@ export const FULL_SETUP_JOURNEY: SetupChapter[] = [
   {
     id: 'email',
     part: 3,
-    title: 'Bank emails (optional)',
+    title: 'Connect bank email (for small payments)',
     summary:
-      'Paste a bank alert to test anytime. When auto-forward is on, copy your personal address into a Gmail filter. OTPs and promos are ignored.',
-    optional: true,
+      'From January 2027 banks may stop SMS for payments of ₹500 or less. They must still email you every payment, so email fills the gap.',
     steps: GMAIL_FORWARD_STEPS,
     cta: { label: 'Set up bank email', to: '/accounts' },
   },
@@ -262,7 +256,7 @@ export const TROUBLESHOOTING: GuideStep[] = [
       'Confirm the automation uses POST, not GET.',
       'On Android, check MacroDroid battery / background permissions.',
       'Copy the SMS link again from Accounts — if you rotated links, update Shortcuts/MacroDroid.',
-      'Render free tier: first open after idle can take up to a minute — retry once.',
+      'Text yourself TALLY TEST Rs 1 and look at the phone’s card in Accounts. It says what arrived.',
     ],
   },
   {
@@ -270,13 +264,16 @@ export const TROUBLESHOOTING: GuideStep[] = [
     bullets: [
       'Gmail forwards to your personal @ address from Accounts — never paste the onrender.com webhook link.',
       'Only forward real debit/credit alerts — OTP and marketing emails are skipped on purpose.',
-      'Try paste mode on Accounts to test one email manually.',
-      'If you do not see a forwarding address yet, auto-forward is still being enabled — paste works meanwhile.',
+      'Paste one alert on Accounts to check that it can be read.',
     ],
   },
   {
+    title: 'Small payments are missing',
+    body: 'Your bank may no longer send SMS for payments of ₹500 or less. Connect bank email, or import a statement.',
+  },
+  {
     title: 'Duplicate transactions',
-    body: 'The same payment via SMS and email may dedupe automatically. If you see a duplicate, delete one in Transactions.',
+    body: 'A payment that arrives by SMS and email is stored once. If you still see two, delete one in Transactions.',
   },
   {
     title: 'Wrong category',

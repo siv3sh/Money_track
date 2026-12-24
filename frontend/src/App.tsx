@@ -1,26 +1,29 @@
+import { lazy, Suspense } from 'react'
 import { BrowserRouter, Navigate, Outlet, Route, Routes } from 'react-router-dom'
 import { AppShell } from './components/AppShell'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { AuthProvider, useAuth } from './context/AuthContext'
 import { ThemeProvider } from './hooks/useTheme'
 import { NavVisibilityProvider } from './hooks/useNavVisibility'
-import { AccountsPage } from './pages/AccountsPage'
-import { AdminPage } from './pages/AdminPage'
-import { DashboardPage } from './pages/DashboardPage'
 import { ForgotPasswordPage } from './pages/ForgotPasswordPage'
-import { GettingStartedPage } from './pages/GettingStartedPage'
-import { ImportPage } from './pages/ImportPage'
 import { LandingPage } from './pages/LandingPage'
 import { PrivacyPage, TermsPage } from './pages/LegalPages'
 import { LoginPage } from './pages/LoginPage'
 import { PricingPage } from './pages/PricingPage'
 import { ResetPasswordPage } from './pages/ResetPasswordPage'
-import { SetupPage } from './pages/SetupPage'
-import { SpendingPage } from './pages/SpendingPage'
-import { TransactionsPage } from './pages/TransactionsPage'
-import { ProfilePage } from './pages/ProfilePage'
 import { VerifyEmailPage } from './pages/VerifyEmailPage'
 import { LoadingBlock } from './components/ui'
+
+// Loaded after sign-in, so the landing page stays light on mobile data
+const AccountsPage = lazy(() => import('./pages/AccountsPage').then((m) => ({ default: m.AccountsPage })))
+const AdminPage = lazy(() => import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })))
+const DashboardPage = lazy(() => import('./pages/DashboardPage').then((m) => ({ default: m.DashboardPage })))
+const GettingStartedPage = lazy(() => import('./pages/GettingStartedPage').then((m) => ({ default: m.GettingStartedPage })))
+const ImportPage = lazy(() => import('./pages/ImportPage').then((m) => ({ default: m.ImportPage })))
+const ProfilePage = lazy(() => import('./pages/ProfilePage').then((m) => ({ default: m.ProfilePage })))
+const SetupPage = lazy(() => import('./pages/SetupPage').then((m) => ({ default: m.SetupPage })))
+const SpendingPage = lazy(() => import('./pages/SpendingPage').then((m) => ({ default: m.SpendingPage })))
+const TransactionsPage = lazy(() => import('./pages/TransactionsPage').then((m) => ({ default: m.TransactionsPage })))
 
 function FullScreenLoading() {
   return (
@@ -65,6 +68,7 @@ export default function App() {
         <NavVisibilityProvider>
           <AuthProvider>
             <BrowserRouter>
+              <Suspense fallback={<FullScreenLoading />}>
               <Routes>
                 <Route path="/" element={<LandingPage />} />
                 <Route path="/privacy" element={<PrivacyPage />} />
@@ -104,6 +108,7 @@ export default function App() {
                 </Route>
                 <Route path="*" element={<Navigate to="/" replace />} />
               </Routes>
+              </Suspense>
             </BrowserRouter>
           </AuthProvider>
         </NavVisibilityProvider>

@@ -48,7 +48,7 @@ export function GettingStartedPage() {
     }
   }
 
-  const smsLive = accounts.some((a) => Boolean(a.last_seen_at))
+  const smsLive = accounts.some((a) => Boolean(a.last_seen_at) || a.last_result === 'test')
 
   return (
     <div className="fade-in mx-auto max-w-3xl space-y-5 pb-10">
@@ -56,7 +56,7 @@ export function GettingStartedPage() {
         title={firstRun ? 'Your setup guide' : 'Help & setup guide'}
         description={
           firstRun
-            ? 'Connect SMS first, then confirm a transaction. Email and imports are optional.'
+            ? 'Connect your phone, then bank email. Importing old statements is optional.'
             : GUIDE_WELCOME.subtitle
         }
       />
@@ -79,13 +79,13 @@ export function GettingStartedPage() {
         >
           {smsLive ? (
             <>
-              <strong>SMS is flowing.</strong> Optional: bank email, salary keywords, then open the
-              dashboard.
+              <strong>Your phone is connected.</strong> Next, connect bank email so small payments
+              are not missed.
             </>
           ) : (
             <>
               <strong>Next:</strong> open Phones & email → Copy SMS link → paste into Shortcuts or
-              MacroDroid. Come back when one bank SMS lands in Transactions.
+              MacroDroid. Then text yourself TALLY TEST Rs 1.
             </>
           )}
         </div>

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useCallback, useEffect, useState } from 'react'
 import { Link, Navigate, useNavigate } from 'react-router-dom'
 import { ArrowLeft, Check, Copy } from 'lucide-react'
 import {
@@ -9,12 +9,15 @@ import {
   type LinkedAccount,
 } from '../api'
 import { GuideSteps, SetupProgressBar } from '../components/GuideSteps'
+import { PhoneConnection } from '../components/PhoneConnection'
 import { useAuth } from '../context/AuthContext'
 import { trackEvent } from '../lib/analytics'
 import { LoadingBlock, PageHeader } from '../components/ui'
 import {
   ANDROID_SMS_JSON_BODY,
+  ANDROID_SMS_REGEX,
   ANDROID_SMS_STEPS,
+  IOS_SHORTCUT_URL,
   IPHONE_SMS_STEPS,
   SETUP_INTRO,
   SETUP_PROGRESS_LABELS,
@@ -32,9 +35,15 @@ export function SetupPage() {
   const [account, setAccount] = useState<LinkedAccount | null>(null)
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
-  const [copied, setCopied] = useState<'url' | 'json' | null>(null)
+  const [copied, setCopied] = useState<'url' | 'json' | 'filter' | null>(null)
 
   const totalSteps = 3
+
+  const accountId = account?.id
+  const onAccounts = useCallback(
+    (items: LinkedAccount[]) => setAccount((prev) => items.find((i) => i.id === accountId) ?? prev),
+    [accountId],
+  )
 
   useEffect(() => {
     if (!user) return
@@ -135,7 +144,7 @@ export function SetupPage() {
     }
   }
 
-  const copyText = async (text: string, kind: 'url' | 'json') => {
+  const copyText = async (text: string, kind: 'url' | 'json' | 'filter') => {
     try {
       await navigator.clipboard.writeText(text)
       setCopied(kind)
@@ -277,26 +286,35 @@ export function SetupPage() {
                   </>
                 )}
               </button>
-              {platform === 'android' ? (
-                <button
-                  type="button"
-                  className="btn gap-1.5 text-sm"
-                  onClick={() => void copyText(ANDROID_SMS_JSON_BODY, 'json')}
-                >
-                  {copied === 'json' ? (
-                    <>
-                      <Check size={14} aria-hidden />
-                      Copied
-                    </>
-                  ) : (
-                    <>
-                      <Copy size={14} aria-hidden />
-                      Copy JSON body
-                    </>
-                  )}
-                </button>
+              {platform === 'ios' && IOS_SHORTCUT_URL ? (
+                <a className="btn text-sm" href={IOS_SHORTCUT_URL} target="_blank" rel="noreferrer">
+                  Get the Tally shortcut
+                </a>
               ) : null}
+              {platform === 'android'
+                ? (
+                    [
+                      ['filter', 'Copy filter', ANDROID_SMS_REGEX],
+                      ['json', 'Copy body text', ANDROID_SMS_JSON_BODY],
+                    ] as const
+                  ).map(([kind, text, value]) => (
+                    <button
+                      key={kind}
+                      type="button"
+                      className="btn gap-1.5 text-sm"
+                      onClick={() => void copyText(value, kind)}
+                    >
+                      {copied === kind ? <Check size={14} aria-hidden /> : <Copy size={14} aria-hidden />}
+                      {copied === kind ? 'Copied' : text}
+                    </button>
+                  ))
+                : null}
             </div>
+            {account ? (
+              <div className="mt-3">
+                <PhoneConnection account={account} onUpdate={onAccounts} />
+              </div>
+            ) : null}
           </div>
 
           <div className="rounded-2xl border border-[var(--border)] bg-[var(--sheet)] p-5 shadow-[var(--elev-1)]">
@@ -304,8 +322,7 @@ export function SetupPage() {
               {platform === 'ios' ? 'On your iPhone' : 'On your Android'}
             </h2>
             <p className="mt-1 text-sm text-[var(--muted)]">
-              Follow these on the phone that gets bank SMS. The link stays above so you can copy
-              again anytime.
+              Open this page on the phone that gets your bank SMS, so you can copy and paste.
             </p>
             <div className="mt-4">
               <GuideSteps steps={platform === 'ios' ? IPHONE_SMS_STEPS : ANDROID_SMS_STEPS} />
@@ -313,13 +330,14 @@ export function SetupPage() {
           </div>
 
           <div className="rounded-xl border border-[var(--border)] bg-[var(--surface)] px-4 py-3 text-sm text-[var(--muted)]">
-            <p className="font-medium text-[var(--text)]">Bank emails?</p>
+            <p className="font-medium text-[var(--text)]">Next: bank email, for small payments</p>
             <p className="mt-1">
-              Optional. After this, open{' '}
+              From January 2027 banks may stop SMS for payments of ₹500 or less, but must still
+              email them. After this, open{' '}
               <Link to="/accounts" className="font-medium text-[var(--sapphire)] hover:underline">
                 Phones & email
               </Link>{' '}
-              to paste a bank alert or set Gmail forward.
+              to connect it.
             </p>
           </div>
 
