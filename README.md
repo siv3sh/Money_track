@@ -72,9 +72,12 @@ pip install -r requirements-dev.txt
 ENV=test python -m pytest -q
 ```
 
+Set `TEST_DATABASE_URL` to an empty throwaway Postgres with migrations 002 and 003 loaded to run the same tests on the production database engine (CI does both). The tests delete everything in it.
+
 | Method | Path | Auth | Notes |
 |--------|------|------|-------|
-| `POST` | `/sms-webhook` | `X-API-Key` | `{ sender, body, timestamp? }` — `timestamp` is epoch millis |
+| `POST` | `/sms-webhook/{token}` | private link | `{ body, sender?, timestamp? }` |
+| `POST` | `/sms-webhook` | `X-API-Key` | Legacy, off unless `ALLOW_LEGACY_API_KEY_WEBHOOK=true` |
 | `GET` | `/transactions` | — | `limit`, `skip`, `card_type`, `bank`, `type`, `date_from`, `date_to`, `sort`, `order` |
 | `DELETE` | `/transactions/{id}` | — | Remove a mis-parsed row |
 | `GET` | `/summary` | — | Totals + this/last month |
@@ -84,12 +87,11 @@ ENV=test python -m pytest -q
 ### Quick webhook test
 
 ```bash
-curl -X POST http://localhost:8000/sms-webhook \
+curl -X POST http://localhost:8000/sms-webhook/YOUR_LINK_TOKEN \
   -H "Content-Type: application/json" \
-  -H "X-API-Key: YOUR_API_KEY" \
   -d '{
     "sender": "HDFCBK",
-    "body": "Rs.500.00 debited from a/c XX1234 at AMAZON on 23-07-26. Avl Bal Rs.12,345.00"
+    "body": "Rs.500.00 debited from a/c XX4321 at AMAZON on 24-12-26. Avl Bal Rs.12,345.00"
   }'
 ```
 
@@ -104,22 +106,15 @@ npm run dev
 
 Open http://localhost:5173 — summary header, monthly chart, merchant spend, filterable table, dark mode.
 
-## 4. iOS Shortcuts
+## 4. Connect a phone and bank email
 
-One Personal Automation per bank sender:
+The steps customers follow live in one place: `frontend/src/lib/setupGuide.ts` (shown on `/setup` and `/accounts`).
 
-1. Trigger: **Message** from that sender (e.g. `VM-HDFCBK` — map sender IDs in `parser.BANK_SENDER_MAP` if needed).
-2. Action: **Get Contents of URL**
-   - URL: `https://YOUR-BACKEND/sms-webhook`
-   - Method: `POST`
-   - Headers: `Content-Type: application/json`, `X-API-Key: <API_KEY>`
-   - JSON body: `{ "sender": "HDFCBK", "body": "<Message Text>" }`  
-     Optionally include `"timestamp": <epoch millis>`.
-3. Turn **Ask Before Running** off.
+- **Phone:** each phone posts to its own private link, `POST /sms-webhook/{token}`, with JSON `{"body": "<message>"}`. `sender` and `timestamp` are optional. A message containing `TALLY TEST` confirms the connection without storing anything.
+- **Bank email:** Gmail forwards bank alerts to `{token}@RESEND_INBOUND_DOMAIN`. Gmail's confirmation code is picked up and shown on `/accounts`.
+- **One-tap iPhone setup:** build the shortcut once on an iPhone (Get Contents of URL, POST, JSON field `body` = Shortcut Input, URL = an import question), share it as an iCloud link and set `VITE_IOS_SHORTCUT_URL`.
 
-Use ngrok/Cloudflare Tunnel while developing against a laptop.
-
-> Note: `BANK_SENDER_MAP` keys are exact (`HDFCBK`, `SBIINB`, …). If Shortcuts sends `VM-HDFCBK`, either pass the bare bank id as `sender`, or extend the map in `parser.py`.
+Message text is stored only with a saved transaction. Delivery logs keep outcomes, never text. `scripts/scrub_old_messages.py` clears what older versions kept.
 
 ## 5. Deploy
 
@@ -129,7 +124,7 @@ Repo root includes a `Dockerfile` and `render.yaml` so Render can build without 
 
 1. New **Web Service** → connect `siv3sh/Money_track`
 2. Runtime: **Docker** (Dockerfile at repo root is auto-detected)
-3. Set env vars: `DATABASE_URL` (Supabase session pooler URI), `API_KEY`, `CORS_ORIGINS` (include your Vercel URL)
+3. Set env vars: `DATABASE_URL` (Supabase session pooler URI), `API_KEY`, `JWT_SECRET` (32+ characters, the app will not start without it), `CORS_ORIGINS` (include your Vercel URL)
 4. Health check path: `/health`
 
 Or use Blueprint: Render → **New Blueprint** → select this repo (`render.yaml`).
